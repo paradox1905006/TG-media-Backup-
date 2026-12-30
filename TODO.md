@@ -1,16 +1,27 @@
-# Paradoxical Gallery — Phase 1 Implementation
+# Roadmap
 
-## Status: In Progress
+Short, honest list of what may come next. Nothing here is promised or
+scheduled; the current focus is backup/restore correctness.
 
-### Steps
-- [x] A1. Add `@Inject` to `MediaStoreDataSource`
-- [x] A2. Add `@Inject` to `GalleryRepository`
-- [x] A3. Add `@HiltViewModel` + `@Inject` to `TimelineViewModel`
-- [x] A4. Add `@HiltViewModel` + `@Inject` to `AlbumsViewModel`
-- [x] B1. Create `di/AppModule.kt` (Room DB, DAOs)
-- [x] C1. Create `gallery/ui/screens/TimelineScreen.kt` + `GalleryGridViewModel`
-- [x] C2. Create `gallery/ui/screens/AlbumsScreen.kt`
-- [x] C3. Create `gallery/ui/screens/AlbumDetailScreen.kt`
-- [x] D1. Wire Gallery tab + routes into `AppNavigation.kt`
-- [x] E1. Build attempted — blocked: no JDK/SDK on PATH in this shell. Build via Android Studio (`File → Sync` then `Build → Build APK`).
+## Near term
 
+- Fresh screenshots for the README and store listing (current ones predate
+  the redesign, AMOLED/colour styles and Multi-Device settings).
+- Pre-flight diagnostics: one tap checks bot validity, forum mode and the
+  admin rights the app needs (Post Messages, Manage Topics, Delete
+  Messages, Pin Messages).
+- Failed-items inbox: per-file retry / exclude with the error reason shown.
+- Charging-only sync option and a per-sync mobile-data cap.
+
+## Later / maybe
+
+- Keep the last few cloud history snapshots with a restore picker, instead
+  of relying on the single pinned message Telegram exposes to bots.
+- "No backup for N days" reminder notification.
+- Notification actions (Pause/Stop) during sync.
+- Per-file restore and History search.
+
+## Not planned
+
+- WebDAV / two-way sync / SQLCipher, a premium tier, or MTProto/TDLib
+  downloads. The app stays a free, Bot-API-based personal backup tool.

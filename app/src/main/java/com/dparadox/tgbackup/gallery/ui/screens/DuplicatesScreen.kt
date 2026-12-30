@@ -16,6 +16,9 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -39,7 +42,13 @@ fun DuplicatesScreen(
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val pendingDeleteIntent by viewModel.pendingDeleteIntent.collectAsStateWithLifecycle()
-    var showDeleteConfirm by remember { mutableStateOf(false) }
+    var showDeleteConfirm by rememberSaveable { mutableStateOf(false) }
+
+    // Groups where every copy is selected: deleting would leave no copy
+    // of that file on the device at all.
+    val allCopiesSelectedGroups = state.groups.count { group ->
+        group.items.isNotEmpty() && group.items.all { it.uri in state.selected }
+    }
 
     val deleteLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartIntentSenderForResult()
@@ -65,11 +74,23 @@ fun DuplicatesScreen(
             titleContentColor = TextPrimary,
             textContentColor = TextSecondary,
             title = { Text("Delete ${state.selected.size} duplicate file(s)?", fontWeight = FontWeight.Bold) },
-            text = { Text("This frees up ${formatBytesDup(viewModel.reclaimableBytes)} of on-device storage. Files already backed up to Telegram remain there.") },
+            text = {
+                Text(
+                    "This frees up ${formatBytesDup(viewModel.reclaimableBytes)} of on-device storage. Files already backed up to Telegram remain there." +
+                        if (allCopiesSelectedGroups > 0) {
+                            "\n\nWarning: in $allCopiesSelectedGroups group(s) every copy is selected, so no copy will remain on this device."
+                        } else {
+                            ""
+                        }
+                )
+            },
             confirmButton = {
                 Button(
                     onClick = { showDeleteConfirm = false; viewModel.deleteSelected() },
-                    colors = ButtonDefaults.buttonColors(containerColor = Destructive, contentColor = MaterialTheme.colorScheme.onPrimary)
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError
+                    )
                 ) { Text("Delete", fontWeight = FontWeight.Bold) }
             },
             dismissButton = {
@@ -107,12 +128,21 @@ fun DuplicatesScreen(
                 }
             }
             state.groups.isEmpty() -> {
+                val context = LocalContext.current
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    EmptyState(
-                        emoji = "✨",
-                        title = "No duplicates found",
-                        subtitle = "Every photo and video on this device is unique."
-                    )
+                    if (hasAnyMediaAccess(context)) {
+                        EmptyState(
+                            icon = Icons.Default.ContentCopy,
+                            title = "No duplicates found",
+                            subtitle = "Every photo and video on this device is unique."
+                        )
+                    } else {
+                        EmptyState(
+                            icon = Icons.Default.ContentCopy,
+                            title = "Media permission not granted",
+                            subtitle = MEDIA_PERMISSION_EMPTY_TEXT
+                        )
+                    }
                 }
             }
             else -> {
@@ -123,16 +153,25 @@ fun DuplicatesScreen(
                 ) {
                     item {
                         Surface(
-                            shape = RoundedCornerShape(14.dp),
+                            shape = RoundedCornerShape(20.dp),
                             color = PrimaryDim
                         ) {
-                            Text(
-                                "${state.groups.size} duplicate group(s) found · ${formatBytesDup(viewModel.reclaimableBytes)} selected for removal",
-                                modifier = Modifier.padding(14.dp),
-                                color = Primary,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold
-                            )
+                            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(
+                                    "${state.groups.size} duplicate group(s) found · ${formatBytesDup(viewModel.reclaimableBytes)} selected for removal",
+                                    color = OnPrimaryContainer,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                if (allCopiesSelectedGroups > 0) {
+                                    Text(
+                                        "Warning: in $allCopiesSelectedGroups group(s) every copy is selected. Deleting them leaves no copy on this device.",
+                                        color = LocalAppColors.current.warning,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                            }
                         }
                     }
                     items(state.groups, key = { it.hash }) { group ->
@@ -153,12 +192,15 @@ fun DuplicatesScreen(
             Button(
                 onClick = { showDeleteConfirm = true },
                 modifier = Modifier.fillMaxWidth().height(52.dp),
-                shape = RoundedCornerShape(16.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = Destructive, contentColor = MaterialTheme.colorScheme.onPrimary)
+                shape = RoundedCornerShape(20.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.error,
+                    contentColor = MaterialTheme.colorScheme.onError
+                )
             ) {
                 Icon(Icons.Default.DeleteSweep, null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(8.dp))
-                Text("Delete ${state.selected.size} selected · ${formatBytesDup(viewModel.reclaimableBytes)}", fontWeight = FontWeight.Bold)
+                Text("Delete ${state.selected.size} selected · ${formatBytesDup(viewModel.reclaimableBytes)}", fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
             }
         }
     }
@@ -170,10 +212,11 @@ private fun DuplicateGroupCard(
     selected: Set<android.net.Uri>,
     onToggle: (android.net.Uri) -> Unit
 ) {
+    val allSelected = group.items.isNotEmpty() && group.items.all { it.uri in selected }
     Column(
         Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(24.dp))
+            .clip(RoundedCornerShape(28.dp))
             .background(MaterialTheme.colorScheme.surfaceContainer)
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
@@ -183,53 +226,90 @@ private fun DuplicateGroupCard(
             style = MaterialTheme.typography.titleSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
+        if (allSelected) {
+            Text(
+                "Warning: every copy in this group is selected. Deleting them leaves no copy on this device.",
+                color = LocalAppColors.current.warning,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+        }
         LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             items(group.items, key = { it.uri.toString() }) { file ->
                 val isSelected = file.uri in selected
                 val isNewest = file == group.items.first()
-                Box(
-                    modifier = Modifier
-                        .size(96.dp)
-                        .clip(RoundedCornerShape(16.dp))
-                        .clickable { onToggle(file.uri) }
+                Column(
+                    modifier = Modifier.width(96.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    AsyncImage(
-                        model = file.uri,
-                        contentDescription = file.displayName,
-                        modifier = Modifier.fillMaxSize(),
-                        contentScale = androidx.compose.ui.layout.ContentScale.Crop
-                    )
-                    if (isSelected) {
-                        Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.45f)))
-                    }
-                    if (isNewest) {
+                    Box(
+                        modifier = Modifier
+                            .size(96.dp)
+                            .clip(RoundedCornerShape(20.dp))
+                            .clickable { onToggle(file.uri) }
+                    ) {
+                        AsyncImage(
+                            model = file.uri,
+                            contentDescription = file.displayName,
+                            modifier = Modifier.fillMaxSize(),
+                            contentScale = androidx.compose.ui.layout.ContentScale.Crop
+                        )
+                        if (isSelected) {
+                            Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.45f)))
+                        }
+                        if (isNewest) {
+                            Box(
+                                Modifier
+                                    .align(Alignment.TopStart)
+                                    .padding(4.dp)
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(LocalAppColors.current.success)
+                                    .padding(horizontal = 5.dp, vertical = 2.dp)
+                            ) {
+                                Text(
+                                    "Keep",
+                                    color = LocalAppColors.current.onSuccess,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
                         Box(
                             Modifier
-                                .align(Alignment.TopStart)
+                                .align(Alignment.BottomEnd)
                                 .padding(4.dp)
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(Success.copy(alpha = 0.85f))
-                                .padding(horizontal = 5.dp, vertical = 2.dp)
+                                .size(20.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    if (isSelected) MaterialTheme.colorScheme.error
+                                    else Color.Black.copy(alpha = 0.5f)
+                                ),
+                            contentAlignment = Alignment.Center
                         ) {
-                            Text("Keep", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+                            Icon(
+                                if (isSelected) Icons.Default.Check else Icons.Default.Circle,
+                                null,
+                                tint = if (isSelected) MaterialTheme.colorScheme.onError else Color.White,
+                                modifier = Modifier.size(12.dp)
+                            )
                         }
                     }
-                    Box(
-                        Modifier
-                            .align(Alignment.BottomEnd)
-                            .padding(4.dp)
-                            .size(20.dp)
-                            .clip(CircleShape)
-                            .background(if (isSelected) Destructive else Color.Black.copy(alpha = 0.5f)),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            if (isSelected) Icons.Default.Check else Icons.Default.Circle,
-                            null,
-                            tint = Color.White,
-                            modifier = Modifier.size(12.dp)
-                        )
-                    }
+                    // Which copy is which: name + folder, so the user can
+                    // tell e.g. Camera/ from Download/ before deleting.
+                    Text(
+                        file.displayName,
+                        fontSize = 11.sp,
+                        color = TextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        file.folderName.ifBlank { "Folder unknown" },
+                        fontSize = 10.sp,
+                        color = TextMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
             }
         }

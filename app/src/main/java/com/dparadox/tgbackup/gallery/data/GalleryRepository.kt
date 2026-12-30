@@ -82,19 +82,32 @@ class GalleryRepository @Inject constructor(
     }
 
     suspend fun moveToTrash(ids: List<Long>) {
+        if (ids.isEmpty()) return
         mediaItemDao.moveToTrash(ids, System.currentTimeMillis())
+        albumDao.recountItemCounts()
     }
 
     suspend fun restoreFromTrash(ids: List<Long>) {
+        if (ids.isEmpty()) return
         mediaItemDao.restoreFromTrash(ids)
+        albumDao.recountItemCounts()
     }
 
     suspend fun deleteFromDb(ids: List<Long>) {
         mediaItemDao.deletePermanently(ids)
     }
 
+    /** Permanently delete every trashed item (system confirmation may follow). */
+    suspend fun emptyTrash(): IntentSender? = deletePermanently(mediaItemDao.getTrashIds())
+
+    suspend fun restoreAllFromTrash() {
+        restoreFromTrash(mediaItemDao.getTrashIds())
+    }
+
     suspend fun deletePermanently(ids: List<Long>): IntentSender? {
-        val items = mediaItemDao.getByMediaStoreIds(ids)
+        if (ids.isEmpty()) return null
+        val items = ids.chunked(500).flatMap { mediaItemDao.getByMediaStoreIds(it) }
+        if (items.isEmpty()) return null
         val uris = items.map { Uri.parse(it.uri) }
         val intentSender = mediaStoreDataSource.deleteMedia(uris)
         if (intentSender == null) {
@@ -127,7 +140,18 @@ class GalleryRepository @Inject constructor(
 
     suspend fun purgeExpiredTrash() {
         val cutoff = System.currentTimeMillis() - TRASH_RETENTION_MS
-        mediaItemDao.deleteExpiredTrash(cutoff)
+        val expiredIds = mediaItemDao.getExpiredTrashIds(cutoff)
+        if (expiredIds.isEmpty()) return
+        // Delete the actual files, not just the DB rows: removing only the
+        // rows would let the next MediaStore sync resurrect the items as
+        // normal gallery entries. On Android 11+ deleting media the app
+        // does not own needs a system confirmation dialog, which a
+        // background refresh cannot show — in that case the items stay in
+        // the Recycle Bin until the user empties it manually.
+        val intentSender = deletePermanently(expiredIds)
+        if (intentSender == null) {
+            albumDao.recountItemCounts()
+        }
     }
 
     companion object {

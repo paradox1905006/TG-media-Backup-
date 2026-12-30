@@ -1,0 +1,1 @@
+v3.2.6: Restore from Other Device — Dashboard Cloud Restore now lists the other phones in the pinned backup index; pick a device and its folders to download its media files to this phone. Media only: the other device's history is never imported or merged, split files are reassembled and hash-verified, and files already on this phone are skipped.

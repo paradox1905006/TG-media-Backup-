@@ -115,8 +115,16 @@ data class AppColors(
     val primaryContainer: Color,
     val onPrimaryContainer: Color,
     val success: Color,
+    val onSuccess: Color,
     val warning: Color,
+    val onWarning: Color,
     val destructive: Color,
+    val onDestructive: Color,
+    // Hero card (Dashboard / Music stats) — matte, style-dependent.
+    val heroContainer: Color,
+    val onHeroContainer: Color,
+    val onHeroMuted: Color,
+    val heroIconContainer: Color,
 )
 
 val LocalAppColors = staticCompositionLocalOf<AppColors> {
@@ -146,11 +154,32 @@ val PrimaryBorder: Color      @Composable get() = LocalAppColors.current.primary
 val OnPrimary: Color          @Composable get() = LocalAppColors.current.onPrimary
 val PrimaryContainer: Color   @Composable get() = LocalAppColors.current.primaryContainer
 val OnPrimaryContainer: Color @Composable get() = LocalAppColors.current.onPrimaryContainer
+val HeroContainer: Color      @Composable get() = LocalAppColors.current.heroContainer
+val OnHeroContainer: Color    @Composable get() = LocalAppColors.current.onHeroContainer
+val OnHeroMuted: Color        @Composable get() = LocalAppColors.current.onHeroMuted
+val HeroIconContainer: Color  @Composable get() = LocalAppColors.current.heroIconContainer
 
-// ── Semantic colours (balanced to read well on light and dark) ────────────
-val Success         = Color(0xFF2E9D5B)
-val SuccessDim      = Color(0x1F2E9D5B)
-val Warning         = Color(0xFFE0A100)
-val WarningDim      = Color(0x1FE0A100)
-val Destructive     = Color(0xFFD93A3A)
-val DestructiveDim  = Color(0x1FD93A3A)
+// ── Semantic colours ───────────────────────────────────────────────────────
+// Themed variants (used through AppColors in Theme.kt) meet WCAG AA
+// (~4.5:1+) as text on their own theme's surfaces:
+//   light: Success 6.1:1, Warning 6.8:1, Destructive uses scheme error
+//   dark:  Success 10.0:1, Warning 10.9:1, Destructive uses scheme error
+// The plain vals below are a compromise for call sites that read a colour
+// outside composition (e.g. inside remember { }); no single value can hit
+// 4.5:1 on both a near-white and a near-black background, so they sit at
+// ~4.1-4.2:1 on both instead of failing one theme badly.
+val SuccessLight    = Color(0xFF146C2E)
+val OnSuccessLight  = Color(0xFFFFFFFF)
+val SuccessDark     = Color(0xFF5FD68B)
+val OnSuccessDark   = Color(0xFF06263C)
+val WarningLight    = Color(0xFF7A4D00)
+val OnWarningLight  = Color(0xFFFFFFFF)
+val WarningDark     = Color(0xFFF2C14E)
+val OnWarningDark   = Color(0xFF06263C)
+
+val Success         = Color(0xFF2F8748)
+val SuccessDim      = Color(0x1F2F8748)
+val Warning         = Color(0xFF9E7018)
+val WarningDim      = Color(0x1F9E7018)
+val Destructive     = Color(0xFFD94141)
+val DestructiveDim  = Color(0x1FD94141)

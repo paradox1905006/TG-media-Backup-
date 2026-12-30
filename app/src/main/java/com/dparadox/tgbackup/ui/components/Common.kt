@@ -102,10 +102,13 @@ fun PremiumCard(
     // Material 3 filled card: tonal surface, no outline, no glow.
     Card(
         modifier = modifier,
-        shape = RoundedCornerShape(24.dp),
+        shape = RoundedCornerShape(28.dp),
         colors = CardDefaults.cardColors(
             containerColor = if (glowing) MaterialTheme.colorScheme.primaryContainer
-                             else MaterialTheme.colorScheme.surfaceContainer,
+                             else MaterialTheme.colorScheme.surfaceContainerLow,
+        ),
+        border = androidx.compose.foundation.BorderStroke(
+            1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)
         ),
     ) {
         Column(content = content)
@@ -120,13 +123,30 @@ fun SectionLabel(
     modifier: Modifier = Modifier,
     accentColor: Color = Primary
 ) {
-    Text(
-        text = text.lowercase().split(" ").joinToString(" ") { it.replaceFirstChar(Char::uppercase) },
-        style = MaterialTheme.typography.titleSmall,
-        fontWeight = FontWeight.SemiBold,
-        color = accentColor,
-        modifier = modifier.padding(start = 4.dp, top = 4.dp)
-    )
+    Row(
+        modifier = modifier.padding(start = 2.dp, top = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Box(
+            Modifier
+                .width(3.dp)
+                .height(14.dp)
+                .clip(RoundedCornerShape(3.dp))
+                .background(accentColor)
+        )
+        Text(
+            text = text.uppercase(),
+            fontSize = 11.sp,
+            fontWeight = FontWeight.ExtraBold,
+            letterSpacing = 1.4.sp,
+            color = TextMuted,
+            maxLines = 1,
+            softWrap = false,
+            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false)
+        )
+    }
 }
 
 // ── Stat tile ─────────────────────────────────────────────────────────────
@@ -141,22 +161,32 @@ fun StatTile(
 ) {
     PremiumCard(modifier = modifier) {
         Column(
-            Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+            Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Box(
-                    Modifier
-                        .size(32.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(accentColor.copy(alpha = 0.12f)),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(icon, null, tint = accentColor, modifier = Modifier.size(17.dp))
-                }
-                Text(label, fontSize = 10.sp, fontWeight = FontWeight.ExtraBold, letterSpacing = 1.sp, color = accentColor)
+            Box(
+                Modifier
+                    .size(36.dp)
+                    .clip(RoundedCornerShape(50))
+                    .background(accentColor.copy(alpha = 0.12f)),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(icon, null, tint = accentColor, modifier = Modifier.size(17.dp))
             }
-            Text(value, fontSize = 26.sp, fontWeight = FontWeight.Bold, color = TextPrimary, letterSpacing = (-0.5).sp)
+            // Label on its own line: icon+label in one row truncated
+            // "BACKED UP" in a ~100dp tile at 360dp width.
+            Text(
+                label, fontSize = 10.sp, fontWeight = FontWeight.ExtraBold,
+                letterSpacing = 0.8.sp, color = accentColor,
+                maxLines = 1, softWrap = false,
+                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+            )
+            Text(
+                value, fontSize = 26.sp, fontWeight = FontWeight.Bold,
+                color = TextPrimary, letterSpacing = (-0.5).sp,
+                maxLines = 1, softWrap = false,
+                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+            )
         }
     }
 }
@@ -180,6 +210,8 @@ fun StatusBadge(
             fontWeight = FontWeight.Bold,
             fontSize = 10.sp,
             letterSpacing = 0.6.sp,
+            maxLines = 1,
+            softWrap = false,
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
         )
     }
@@ -251,7 +283,7 @@ fun GradientDivider(modifier: Modifier = Modifier) {
 
 @Composable
 fun EmptyState(
-    emoji: String,
+    icon: ImageVector,
     title: String,
     subtitle: String,
     modifier: Modifier = Modifier
@@ -261,8 +293,16 @@ fun EmptyState(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        Text(emoji, fontSize = 48.sp)
-        Text(title, fontWeight = FontWeight.Bold, color = TextPrimary, fontSize = 17.sp)
+        Box(
+            Modifier
+                .size(76.dp)
+                .clip(RoundedCornerShape(50))
+                .background(PrimaryDim),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(icon, null, tint = Primary, modifier = Modifier.size(34.dp))
+        }
+        Text(title, fontWeight = FontWeight.Bold, color = TextPrimary, fontSize = 17.sp, textAlign = androidx.compose.ui.text.style.TextAlign.Center, modifier = Modifier.padding(horizontal = 24.dp))
         Text(
             subtitle,
             color = TextMuted,
@@ -286,7 +326,7 @@ fun DeleteConfirmationDialog(
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = SurfaceElevated,
-        shape = RoundedCornerShape(24.dp),
+        shape = RoundedCornerShape(28.dp),
         title = {
             Text(
                 if (isPermanent) "Delete Permanently?" else "Move to Recycle Bin?",
@@ -299,7 +339,7 @@ fun DeleteConfirmationDialog(
                 if (isPermanent) {
                     "Are you sure you want to permanently delete $count item${if (count > 1) "s" else ""}? This action cannot be undone."
                 } else {
-                    "Selected $count item${if (count > 1) "s" else ""} will be moved to the Recycle Bin. They will be stored there for 30 days before being permanently deleted."
+                    "Selected $count item${if (count > 1) "s" else ""} will be moved to the Recycle Bin. You can restore them from there; after 30 days the app permanently deletes them (Android may ask you to confirm, or you can empty the Bin yourself)."
                 },
                 color = TextSecondary,
                 fontSize = 14.sp
@@ -308,15 +348,25 @@ fun DeleteConfirmationDialog(
         confirmButton = {
             Button(
                 onClick = onConfirm,
-                colors = ButtonDefaults.buttonColors(containerColor = Primary),
-                shape = RoundedCornerShape(12.dp)
+                colors = if (isPermanent) {
+                    ButtonDefaults.buttonColors(
+                        containerColor = LocalAppColors.current.destructive,
+                        contentColor = LocalAppColors.current.onDestructive
+                    )
+                } else {
+                    ButtonDefaults.buttonColors(
+                        containerColor = Primary,
+                        contentColor = OnPrimary
+                    )
+                },
+                shape = RoundedCornerShape(16.dp)
             ) {
                 Text(if (isPermanent) "Delete" else "Move to Bin", fontWeight = FontWeight.Bold)
             }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) {
-                Text("Cancel", color = TextMuted)
+                Text("Cancel", color = TextSecondary)
             }
         }
     )

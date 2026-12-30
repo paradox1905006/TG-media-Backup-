@@ -10,8 +10,11 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -38,6 +41,7 @@ fun AlbumsScreen(
     viewModel: AlbumsViewModel = hiltViewModel()
 ) {
     val albums by viewModel.albums.collectAsStateWithLifecycle()
+    val isSyncing by viewModel.isSyncing.collectAsStateWithLifecycle()
 
     Column(
         modifier = Modifier
@@ -59,11 +63,26 @@ fun AlbumsScreen(
                 color = TextPrimary
             )
             Text("Browse by folder", fontSize = 11.sp, color = TextMuted)
+            IconButton(onClick = { viewModel.refresh() }, enabled = !isSyncing) {
+                if (isSyncing) {
+                    CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                } else {
+                    Icon(Icons.Default.Refresh, "Refresh albums", tint = Primary)
+                }
+            }
         }
 
-        if (albums.isEmpty()) {
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text("No albums yet. Pull to refresh in Timeline.", color = TextMuted, fontSize = 14.sp)
+        if (albums.isEmpty() && !isSyncing) {
+            val context = LocalContext.current
+            Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+                Text(
+                    if (hasAnyMediaAccess(context)) {
+                        "No albums found. Folders containing photos or videos will appear here; tap the refresh icon to rescan."
+                    } else {
+                        MEDIA_PERMISSION_EMPTY_TEXT
+                    },
+                    color = TextMuted, fontSize = 14.sp, textAlign = TextAlign.Center
+                )
             }
             return@Column
         }
@@ -93,7 +112,7 @@ private fun AlbumCard(
     val cs = MaterialTheme.colorScheme
     Column(
         modifier = Modifier
-            .clip(RoundedCornerShape(16.dp))
+            .clip(RoundedCornerShape(20.dp))
             .clickable(onClick = onClick)
             .padding(bottom = 4.dp)
     ) {
@@ -101,7 +120,7 @@ private fun AlbumCard(
             Modifier
                 .fillMaxWidth()
                 .aspectRatio(1f)
-                .clip(RoundedCornerShape(16.dp))
+                .clip(RoundedCornerShape(20.dp))
                 .background(cs.surfaceContainerHigh),
             contentAlignment = Alignment.Center
         ) {

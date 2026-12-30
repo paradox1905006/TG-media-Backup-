@@ -49,24 +49,60 @@ Or just copy the APK to your phone and open it in a file manager.
 
 ---
 
-## Release / Signed APK (optional — only needed for Play Store)
+## Release / Signed APK
+
+A signed release build is **not** only for the Play Store. Android only
+installs an update over an existing app when the new APK is signed with the
+**same key** as the installed one, so every APK you share for sideloading
+must be signed with your release key — and you must keep that key forever.
+Lose it, and users have to uninstall (losing local app data) to update.
+
+### 1. Generate a keystore (once, keep it backed up and private)
 
 ```bash
-# 1. Generate a keystore (do this once, keep it safe!)
 keytool -genkeypair -v \
   -keystore my-release-key.jks \
   -keyalg RSA -keysize 2048 -validity 10000 \
   -alias tg-paradox
-
-# 2. Build signed release APK
-./gradlew assembleRelease \
-  -Pandroid.injected.signing.store.file=my-release-key.jks \
-  -Pandroid.injected.signing.store.password=YOUR_STORE_PASSWORD \
-  -Pandroid.injected.signing.key.alias=tg-paradox \
-  -Pandroid.injected.signing.key.password=YOUR_KEY_PASSWORD
-
-# Output: app/build/outputs/apk/release/app-release.apk
 ```
+
+`keytool` prompts for the passwords interactively. Never put passwords on a
+command line (they leak into shell history and process listings), and never
+commit the `.jks` file — it is covered by `.gitignore`.
+
+### 2. Create keystore.properties
+
+Copy `keystore.properties.example` to `keystore.properties` in the project
+root and fill in your values:
+
+```properties
+storeFile=my-release-key.jks
+storePassword=<your keystore password>
+keyAlias=tg-paradox
+keyPassword=<your key password>
+```
+
+`keystore.properties` is gitignored. `storeFile` is resolved relative to the
+project root (an absolute path also works). When this file is missing — CI,
+F-Droid, a fresh clone — the project still configures and builds, but
+`assembleRelease` produces an **unsigned** APK that cannot be installed as
+an update.
+
+### 3. Build and verify
+
+```bash
+./gradlew assembleRelease
+# Output: app/build/outputs/apk/release/app-release.apk
+
+# Verify signature schemes (V1 + V2 + V3 must all be true) and certificate:
+$ANDROID_HOME/build-tools/<version>/apksigner verify --verbose --print-certs \
+  app/build/outputs/apk/release/app-release.apk
+```
+
+The release signing config enables V1, V2 and V3 signing so the APK
+installs on every OEM installer. Check the `apksigner` output before
+publishing — if it reports the APK as unsigned or a scheme as false, do
+not publish that file.
 
 ---
 
@@ -78,3 +114,18 @@ keytool -genkeypair -v \
 | `License not accepted` | Run `$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses` |
 | `java: command not found` | Install JDK 17+ and add to PATH |
 | Gradle sync fails in Studio | `File → Invalidate Caches → Invalidate and Restart` |
+
+## Backup index note (v3.2.5)
+
+Restore discovery uses one pinned index message listing each device's
+latest DB backup. Snapshots are never auto-deleted; old backup files
+accumulate in the group until removed manually in Telegram. Do not
+delete or unpin the index message.
+
+## Cross-device restore note (v3.2.6)
+
+Dashboard → Cloud Restore → Restore from Other Device reads the pinned
+index, downloads the picked device's selected folders as media only, and
+never imports that device's history. The download job is stored as
+`cross_device_restore_job.json` in app-private storage until it finishes,
+so it survives process death; cancelling the restore discards it.

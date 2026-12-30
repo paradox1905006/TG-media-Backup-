@@ -8,7 +8,6 @@ import android.util.Log
 import androidx.documentfile.provider.DocumentFile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import java.io.File
 import java.io.InputStream
 import java.security.MessageDigest
 
@@ -19,26 +18,37 @@ class FileSyncEngine(private val context: Context) {
 
     companion object {
         private const val TAG = "FileSyncEngine"
-        // Telegram Bot API hard limit: 50 MB
-        const val MAX_UPLOAD_BYTES = 50L * 1024L * 1024L
 
-        // Chunk size used for split-uploading files larger than MAX_UPLOAD_BYTES.
-        //
-        // FIX: This was 45 MB, which uploads fine (sendDocument allows up to 50 MB),
-        //      but Telegram's Bot API enforces a SEPARATE, much smaller limit on
-        //      *downloading* files back out via getFile(): any file above 20 MB
-        //      returns "file is too big" and getFile() fails outright. That's why
-        //      every split/chunked upload appeared to work but could never be
-        //      restored — DownloadWorker.restoreSplitFile() would throw on the
-        //      very first chunk it tried to download, get caught by the outer
-        //      try/catch in DownloadWorker.runDownload(), get logged, and the
-        //      record would stay isDownloaded = false forever (retried and
-        //      failed identically on every subsequent restore run). Whole,
-        //      non-split files under ~20 MB were never affected, which is why
-        //      "normal" files always restored fine.
-        //      Chunks now stay under the 20 MB download ceiling, with headroom
-        //      for multipart/form overhead.
+        /**
+         * Largest file uploaded as a single Telegram message: 18 MiB.
+         *
+         * The Bot API allows uploading up to 50 MB, but getFile() refuses
+         * to download anything above ~20 MB, so a single-message upload
+         * between 20 and 50 MB was a backup the app itself could never
+         * restore. Everything above this threshold is split into chunks
+         * (see [SPLIT_CHUNK_BYTES]) on every path, encrypted included.
+         */
+        const val MAX_UPLOAD_BYTES = 18L * 1024L * 1024L
+
+        /** Files larger than this are split-uploaded. Same value as [MAX_UPLOAD_BYTES]. */
+        const val SPLIT_THRESHOLD_BYTES = MAX_UPLOAD_BYTES
+
+        /** Chunk size for split uploads; stays under the ~20 MB download ceiling. */
         const val SPLIT_CHUNK_BYTES = 18L * 1024L * 1024L
+
+        /** Bot API getFile download ceiling (~20 MB). */
+        const val DOWNLOAD_LIMIT_BYTES = 20L * 1024L * 1024L
+
+        /**
+         * True if a stored record is a legacy single-message upload too
+         * large to download back through the Bot API. Such records need a
+         * split re-upload; they must not be reported as restorable.
+         */
+        fun isLegacyUnrestorable(fileSize: Long, isSplit: Boolean, encrypted: Boolean = false): Boolean {
+            if (isSplit) return false
+            val effective = if (encrypted) fileSize + EncryptionUtils.ENCRYPTION_OVERHEAD_BYTES else fileSize
+            return effective > DOWNLOAD_LIMIT_BYTES
+        }
     }
 
     private val hashCache = mutableMapOf<String, Pair<Long, String>>()
@@ -161,11 +171,22 @@ class FileSyncEngine(private val context: Context) {
      * @param includeAudio When true, music/audio files are scanned alongside
      * photos & videos for the Music Backup feature.
      */
+    /**
+     * @param dbLookup legacy size+mtime hint. It is deliberately NOT trusted
+     * as proof of identity (two different files with the same size saved in
+     * the same second would collide and one would silently never back up),
+     * so it no longer short-circuits hashing. Kept for source compatibility.
+     * @param verifiedDbLookup identity-checked shortcut: receives size,
+     * mtime, display name, folder and URI string, and may return a stored
+     * hash only when name/folder or the exact URI also match (see
+     * UploadedFileDao.findVerifiedHashes). Returning null hashes the file.
+     */
     suspend fun scanAllMedia(
         onProgress: suspend (scanned: Int, total: Int) -> Unit = { _, _ -> },
         dbLookup: (suspend (size: Long, modified: Long) -> String?)? = null,
         limitToFolder: String? = null,
-        includeAudio: Boolean = false
+        includeAudio: Boolean = false,
+        verifiedDbLookup: (suspend (size: Long, modified: Long, name: String, folder: String, uriString: String) -> String?)? = null
     ): List<MediaFile> = withContext(Dispatchers.IO) {
 
         val results = mutableListOf<MediaFile>()
@@ -268,7 +289,11 @@ class FileSyncEngine(private val context: Context) {
                     continue
                 }
                 
-                val existingHash = dbLookup?.invoke(row.size, row.modified)
+                // Never borrow a hash on size+mtime alone (see dbLookup doc):
+                // only the identity-checked lookup may skip real hashing.
+                val existingHash = verifiedDbLookup?.invoke(
+                    row.size, row.modified, row.name, row.folder, row.uri.toString()
+                )
                 val hash = existingHash ?: hashFile(row.uri, row.size, row.modified)
 
                 if (hash != null) {
@@ -302,7 +327,8 @@ class FileSyncEngine(private val context: Context) {
         folderUri: Uri,
         onProgress: suspend (scanned: Int, total: Int) -> Unit = { _, _ -> },
         dbLookup: (suspend (size: Long, modified: Long) -> String?)? = null,
-        includeAudio: Boolean = false
+        includeAudio: Boolean = false,
+        verifiedDbLookup: (suspend (size: Long, modified: Long, name: String, folder: String, uriString: String) -> String?)? = null
     ): List<MediaFile> = withContext(Dispatchers.IO) {
         val results = mutableListOf<MediaFile>()
         val root = DocumentFile.fromTreeUri(context, folderUri) ?: return@withContext emptyList()
@@ -310,11 +336,14 @@ class FileSyncEngine(private val context: Context) {
         
         val allFilesWithPaths = mutableListOf<Pair<DocumentFile, String>>()
         
-        fun collectFiles(dir: DocumentFile, currentPath: String) {
+        val visitedDirs = mutableSetOf<String>()
+        fun collectFiles(dir: DocumentFile, currentPath: String, depth: Int = 0) {
+            // Cycle/depth guard: a SAF tree with a loop must not recurse forever.
+            if (depth > 32 || !visitedDirs.add(dir.uri.toString())) return
             dir.listFiles().forEach {
                 if (it.isDirectory) {
                     val nextPath = if (currentPath.isEmpty()) it.name ?: "" else "$currentPath/${it.name}"
-                    collectFiles(it, nextPath)
+                    collectFiles(it, nextPath, depth + 1)
                 } else if (it.isFile) {
                     val mime = it.type ?: ""
                     val isMatch = mime.startsWith("image/") || mime.startsWith("video/") ||
@@ -334,7 +363,9 @@ class FileSyncEngine(private val context: Context) {
         for ((file, path) in allFilesWithPaths) {
             val size = file.length()
             val modified = file.lastModified() / 1000L
-            val existingHash = dbLookup?.invoke(size, modified)
+            val existingHash = verifiedDbLookup?.invoke(
+                size, modified, file.name ?: "unknown", path, file.uri.toString()
+            )
             val hash = existingHash ?: hashFile(file.uri, size, modified)
             
             if (hash != null) {
@@ -398,9 +429,14 @@ class FileSyncEngine(private val context: Context) {
         uri: Uri,
         size: Long,
         modifiedSeconds: Long,
-        dbLookup: (suspend (size: Long, modified: Long) -> String?)? = null
+        dbLookup: (suspend (size: Long, modified: Long) -> String?)? = null,
+        verifiedDbLookup: (suspend (size: Long, modified: Long, name: String, folder: String, uriString: String) -> String?)? = null,
+        displayName: String = "",
+        folderName: String = ""
     ): String? = withContext(Dispatchers.IO) {
-        dbLookup?.invoke(size, modifiedSeconds) ?: hashFile(uri, size, modifiedSeconds)
+        // dbLookup (size+mtime only) is not identity proof; see scanAllMedia.
+        verifiedDbLookup?.invoke(size, modifiedSeconds, displayName, folderName, uri.toString())
+            ?: hashFile(uri, size, modifiedSeconds)
     }
 
     private fun hashFile(uri: Uri, size: Long, modifiedSeconds: Long): String? {

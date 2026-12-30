@@ -1,6 +1,7 @@
 package com.dparadox.tgbackup.gallery.ui.screens
 
 import android.content.Intent
+import android.widget.VideoView
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.IntentSenderRequest
@@ -18,7 +19,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
+import androidx.activity.compose.BackHandler
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -33,6 +36,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -60,12 +64,17 @@ fun MediaViewerScreen(
     val mediaIds by viewModel.mediaIds.collectAsStateWithLifecycle()
     val pendingDeleteIntent by viewModel.pendingDeleteIntent.collectAsStateWithLifecycle()
     val context = LocalContext.current
-    var showDeleteDialog by remember { mutableStateOf(false) }
-    var itemToDelete by remember { mutableStateOf<Long?>(null) }
-    var isDeletePermanent by remember { mutableStateOf(false) }
-    var showBars by remember { mutableStateOf(true) }
-    var showDetails by remember { mutableStateOf(false) }
-    var hasSetInitialPage by remember { mutableStateOf(false) }
+    var showDeleteDialog by rememberSaveable { mutableStateOf(false) }
+    var itemToDelete by rememberSaveable { mutableStateOf<Long?>(null) }
+    var isDeletePermanent by rememberSaveable { mutableStateOf(false) }
+    var showBars by rememberSaveable { mutableStateOf(true) }
+    var showDetails by rememberSaveable { mutableStateOf(false) }
+    var hasSetInitialPage by rememberSaveable { mutableStateOf(false) }
+    // Survives rotation/process death so the viewer reopens on the same
+    // item instead of jumping back to the tapped one.
+    var savedPage by rememberSaveable { mutableIntStateOf(-1) }
+
+    BackHandler(enabled = showDetails) { showDetails = false }
 
     val editLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -109,14 +118,27 @@ fun MediaViewerScreen(
         }
     }
 
-    // Update initial page when mediaIds loads for the first time
+    // Update initial page when mediaIds loads for the first time.
+    // After rotation hasSetInitialPage is already true and the pager
+    // restores its own page, so the current item is kept.
     LaunchedEffect(mediaIds) {
         if (mediaIds.isNotEmpty() && !hasSetInitialPage) {
-            val idx = mediaIds.indexOf(initialMediaId)
-            if (idx != -1) {
-                pagerState.scrollToPage(idx)
+            val target = when {
+                savedPage in mediaIds.indices -> savedPage
+                else -> mediaIds.indexOf(initialMediaId)
+            }
+            if (target != -1) {
+                pagerState.scrollToPage(target)
             }
             hasSetInitialPage = true
+        }
+    }
+
+    // Only start recording after the initial page is set, otherwise the
+    // pager's starting page 0 would overwrite the restored page.
+    LaunchedEffect(pagerState, hasSetInitialPage) {
+        if (hasSetInitialPage) {
+            snapshotFlow { pagerState.currentPage }.collect { savedPage = it }
         }
     }
 
@@ -163,6 +185,7 @@ fun MediaViewerScreen(
                     val mediaId = mediaIds[page]
                     MediaItemView(
                         mediaStoreId = mediaId,
+                        isCurrentPage = page == pagerState.currentPage,
                         viewModel = viewModel,
                         onScaleChanged = { isZoomed = it > 1f },
                         onTap = { showBars = !showBars },
@@ -213,7 +236,7 @@ fun MediaViewerScreen(
                         modifier = Modifier.weight(1f).padding(horizontal = 8.dp)
                     ) {
                         currentItem?.let {
-                            Text(it.displayName, color = Color.White, style = MaterialTheme.typography.titleMedium, maxLines = 1)
+                            Text(it.displayName, color = Color.White, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
                             Text(
                                 SimpleDateFormat("dd MMM yyyy, HH:mm", Locale.getDefault()).format(Date(it.dateTaken)),
                                 color = Color.White.copy(0.7f),
@@ -232,10 +255,10 @@ fun MediaViewerScreen(
                             }
                             IconButton(onClick = {
                                 itemToDelete = item.mediaStoreId
-                                isDeletePermanent = true 
+                                isDeletePermanent = false
                                 showDeleteDialog = true
                             }) {
-                                Icon(Icons.Default.Delete, "Delete", tint = Color.White)
+                                Icon(Icons.Default.Delete, "Move to Recycle Bin", tint = Color.White)
                             }
                         } else {
                             IconButton(onClick = {
@@ -258,7 +281,9 @@ fun MediaViewerScreen(
 
         // Bottom Bar
         AnimatedVisibility(
-            visible = showBars,
+            // Hide entirely for trashed items — previously an empty pill
+            // bar floated at the bottom with no actions inside.
+            visible = showBars && currentItem != null && !currentItem!!.isTrashed,
             enter = fadeIn() + slideInVertically(initialOffsetY = { it }),
             exit = fadeOut() + slideOutVertically(targetOffsetY = { it }),
             modifier = Modifier.align(Alignment.BottomCenter)
@@ -266,7 +291,7 @@ fun MediaViewerScreen(
             Surface(
                 color = Color(0xFF1F1F23).copy(alpha = 0.85f),
                 contentColor = Color.White,
-                shape = RoundedCornerShape(28.dp),
+                shape = RoundedCornerShape(32.dp),
                 modifier = Modifier
                     .navigationBarsPadding()
                     .padding(horizontal = 24.dp, vertical = 16.dp)
@@ -375,13 +400,14 @@ private fun ViewerAction(
     ) {
         Icon(icon, null, modifier = Modifier.size(22.dp))
         Spacer(Modifier.height(4.dp))
-        Text(label, style = MaterialTheme.typography.labelMedium)
+        Text(label, style = MaterialTheme.typography.labelMedium, maxLines = 1, softWrap = false)
     }
 }
 
 @Composable
 private fun MediaItemView(
     mediaStoreId: Long,
+    isCurrentPage: Boolean,
     viewModel: MediaViewerViewModel,
     onScaleChanged: (Float) -> Unit,
     onTap: () -> Unit,
@@ -508,35 +534,166 @@ private fun MediaItemView(
                 )
                 
                 if (mediaItem.mediaType == com.dparadox.tgbackup.gallery.model.MediaType.VIDEO && scale == 1f) {
-                    IconButton(
-                        onClick = {
-                            try {
-                                val intent = Intent(Intent.ACTION_VIEW).apply {
-                                    setDataAndType(mediaItem.uri, mediaItem.mimeType)
-                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                }
-                                context.startActivity(intent)
-                            } catch (_: Exception) {
-                                try {
-                                    val fallbackIntent = Intent(Intent.ACTION_VIEW).apply {
-                                        setDataAndType(mediaItem.uri, "video/*")
-                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                    }
-                                    context.startActivity(Intent.createChooser(fallbackIntent, "Play video with"))
-                                } catch (_: Exception) {
-                                    Toast.makeText(context, "No video player found", Toast.LENGTH_SHORT).show()
-                                }
-                            }
-                        },
-                        modifier = Modifier
-                            .align(Alignment.Center)
-                            .size(80.dp)
-                            .background(Color.Black.copy(0.5f), CircleShape)
-                    ) {
-                        Icon(Icons.Default.PlayArrow, null, tint = Color.White, modifier = Modifier.size(56.dp))
-                    }
+                    InlineVideoPlayer(
+                        item = mediaItem,
+                        isCurrentPage = isCurrentPage,
+                        modifier = Modifier.align(Alignment.Center)
+                    )
                 }
             }
         } ?: CircularProgressIndicator(color = Primary)
+    }
+}
+
+
+/**
+ * Inline video playback inside the viewer (platform VideoView — no extra
+ * dependency). Starts only when the user taps play, pauses when the page
+ * is swiped away, and offers play/pause plus a seek bar.
+ */
+@Composable
+private fun InlineVideoPlayer(
+    item: MediaItem,
+    isCurrentPage: Boolean,
+    modifier: Modifier = Modifier
+) {
+    var started by remember(item.mediaStoreId) { mutableStateOf(false) }
+    var playing by remember(item.mediaStoreId) { mutableStateOf(false) }
+    var positionMs by remember(item.mediaStoreId) { mutableLongStateOf(0L) }
+    var durationMs by remember(item.mediaStoreId) {
+        mutableLongStateOf(item.durationMs ?: 0L)
+    }
+    var scrubbing by remember { mutableStateOf(false) }
+    var scrubValue by remember { mutableFloatStateOf(0f) }
+    val videoViewRef = remember { mutableStateOf<VideoView?>(null) }
+
+    // Pause when swiped away from this page.
+    LaunchedEffect(isCurrentPage) {
+        if (!isCurrentPage && playing) {
+            videoViewRef.value?.pause()
+            playing = false
+        }
+    }
+    DisposableEffect(item.mediaStoreId) {
+        onDispose { videoViewRef.value?.stopPlayback() }
+    }
+    // Pause when the app leaves the foreground so audio never plays on
+    // behind other apps; the user resumes manually on return.
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_PAUSE && playing) {
+                videoViewRef.value?.pause()
+                playing = false
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    // Poll position only while actually playing.
+    LaunchedEffect(started, playing) {
+        while (started && playing) {
+            val vv = videoViewRef.value
+            if (vv != null && !scrubbing) {
+                positionMs = vv.currentPosition.toLong()
+                if (vv.duration > 0) durationMs = vv.duration.toLong()
+            }
+            kotlinx.coroutines.delay(400)
+        }
+    }
+
+    if (!started) {
+        IconButton(
+            onClick = { started = true; playing = true },
+            modifier = modifier
+                .size(80.dp)
+                .background(Color.Black.copy(0.5f), CircleShape)
+        ) {
+            Icon(Icons.Default.PlayArrow, "Play video", tint = Color.White, modifier = Modifier.size(56.dp))
+        }
+        return
+    }
+
+    Box(Modifier.fillMaxSize()) {
+        AndroidView(
+            factory = { ctx ->
+                VideoView(ctx).apply {
+                    videoViewRef.value = this
+                    // Let pager swipe / tap-to-toggle-bars gestures reach
+                    // Compose instead of being swallowed by the surface.
+                    isClickable = false
+                    isFocusable = false
+                    setVideoURI(item.uri)
+                    setOnPreparedListener { mp ->
+                        if (mp.duration > 0) durationMs = mp.duration.toLong()
+                        if (playing) start()
+                    }
+                    setOnCompletionListener {
+                        playing = false
+                        positionMs = durationMs
+                    }
+                    setOnErrorListener { _, _, _ ->
+                        // Unsupported codec etc.: fail soft back to the
+                        // thumbnail + play button instead of a system dialog.
+                        playing = false
+                        started = false
+                        Toast.makeText(ctx, "Couldn't play this video", Toast.LENGTH_SHORT).show()
+                        true
+                    }
+                }
+            },
+            modifier = Modifier.fillMaxSize()
+        )
+        // Controls: play/pause + seek, above the viewer's bottom action bar.
+        Surface(
+            color = Color.Black.copy(alpha = 0.55f),
+            contentColor = Color.White,
+            shape = RoundedCornerShape(28.dp),
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp, vertical = 92.dp)
+        ) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                IconButton(onClick = {
+                    val vv = videoViewRef.value
+                    if (playing) { vv?.pause(); playing = false }
+                    else {
+                        // Restart from the beginning after completion.
+                        if (durationMs > 0 && positionMs >= durationMs) {
+                            vv?.seekTo(0); positionMs = 0L
+                        }
+                        vv?.start(); playing = true
+                    }
+                }) {
+                    Icon(
+                        if (playing) Icons.Default.Pause else Icons.Default.PlayArrow,
+                        contentDescription = if (playing) "Pause" else "Play",
+                        tint = Color.White
+                    )
+                }
+                val total = durationMs.coerceAtLeast(1L)
+                val shown = if (scrubbing) (scrubValue * total).toLong()
+                            else positionMs.coerceIn(0L, total)
+                Text(formatDuration(shown), fontSize = 11.sp, color = Color.White)
+                Slider(
+                    value = if (scrubbing) scrubValue
+                            else (shown.toFloat() / total).coerceIn(0f, 1f),
+                    onValueChange = { scrubbing = true; scrubValue = it },
+                    onValueChangeFinished = {
+                        val target = (scrubValue * total).toLong()
+                        videoViewRef.value?.seekTo(target.toInt())
+                        positionMs = target
+                        scrubbing = false
+                    },
+                    modifier = Modifier.weight(1f)
+                )
+                Text(formatDuration(total), fontSize = 11.sp, color = Color.White)
+            }
+        }
     }
 }

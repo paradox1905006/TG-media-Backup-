@@ -27,6 +27,9 @@ interface MediaItemDao {
     @Query("DELETE FROM gallery_media_items WHERE isTrashed = 1 AND trashedAt < :cutoff")
     suspend fun deleteExpiredTrash(cutoff: Long)
 
+    @Query("SELECT mediaStoreId FROM gallery_media_items WHERE isTrashed = 1 AND trashedAt < :cutoff")
+    suspend fun getExpiredTrashIds(cutoff: Long): List<Long>
+
     @Query("SELECT * FROM gallery_media_items WHERE mediaStoreId = :mediaStoreId LIMIT 1")
     suspend fun getByMediaStoreId(mediaStoreId: Long): MediaItemEntity?
 
@@ -35,6 +38,12 @@ interface MediaItemDao {
 
     @Query("SELECT * FROM gallery_media_items WHERE mediaStoreId IN (:ids)")
     suspend fun getByMediaStoreIds(ids: List<Long>): List<MediaItemEntity>
+
+    @Query("SELECT mediaStoreId FROM gallery_media_items")
+    suspend fun getAllMediaStoreIds(): List<Long>
+
+    @Query("SELECT mediaStoreId FROM gallery_media_items WHERE isTrashed = 1")
+    suspend fun getTrashIds(): List<Long>
 
     @Query("SELECT * FROM gallery_media_items WHERE isHidden = 0 AND isTrashed = 0 ORDER BY dateTaken DESC")
     fun pagingSourceTimeline(): PagingSource<Int, MediaItemEntity>

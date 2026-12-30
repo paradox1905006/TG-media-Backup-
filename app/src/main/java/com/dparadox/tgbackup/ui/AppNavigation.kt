@@ -7,6 +7,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.*
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.background
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -19,6 +20,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -51,14 +54,26 @@ fun AppNavigation(viewModel: MainViewModel) {
         arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
     }
 
+    val context = androidx.compose.ui.platform.LocalContext.current
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
-    ) {}
-    LaunchedEffect(Unit) { permissionLauncher.launch(permissions) }
+    ) {
+        // Result is re-read where it matters: the Gallery tab shows an
+        // honest permission banner with a Grant button when access is
+        // denied, and re-checks on resume after a Settings visit.
+    }
+    LaunchedEffect(Unit) {
+        val alreadyGranted = permissions.all { permission ->
+            androidx.core.content.ContextCompat.checkSelfPermission(
+                context, permission
+            ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        }
+        if (!alreadyGranted) permissionLauncher.launch(permissions)
+    }
 
     data class Tab(val route: String, val label: String, val icon: ImageVector)
     val tabs = listOf(
-        Tab("dashboard", "Home",      Icons.Default.Home),
+        Tab("dashboard", "Dashboard",      Icons.Default.Home),
         Tab("gallery",   "Gallery",   Icons.Default.PhotoLibrary),
         Tab("music",     "Music",     Icons.Default.MusicNote),
         Tab("folders",   "Folders",   Icons.Default.FolderOpen),
@@ -73,48 +88,69 @@ fun AppNavigation(viewModel: MainViewModel) {
             val currentRoute = navBackStackEntry?.destination?.route
             if (currentRoute == "terms") return@Scaffold
 
-            // Standard Material 3 navigation bar
-            Box(modifier = Modifier.fillMaxWidth()) {
-                NavigationBar(
-                    containerColor = MaterialTheme.colorScheme.surfaceContainer,
-                    modifier = Modifier.fillMaxWidth()
+            // Custom 6-tab bar: the stock NavigationBarItem indicator (56dp)
+            // plus labelMedium text does not fit 6 tabs on a 360dp phone —
+            // "Dashboard" truncated and the edge pills clipped at the corners.
+            // Equal-weight cells, a 48dp pill and a 10sp single-line label
+            // keep every label fully visible with the pill inside the screen.
+            val currentDest = navBackStackEntry?.destination
+            Surface(color = MaterialTheme.colorScheme.surfaceContainerLow) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .navigationBarsPadding()
+                        .padding(horizontal = 4.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    val currentDest = navBackStackEntry?.destination
                     tabs.forEach { tab ->
                         val isSelected = currentDest?.hierarchy?.any { it.route == tab.route } == true
-                        NavigationBarItem(
-                            selected = isSelected,
-                            onClick = {
-                                navController.navigate(tab.route) {
-                                    popUpTo(navController.graph.startDestinationId) { saveState = true }
-                                    launchSingleTop = true
-                                    restoreState = true
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(20.dp))
+                                .selectable(selected = isSelected, role = Role.Tab) {
+                                    navController.navigate(tab.route) {
+                                        popUpTo(navController.graph.startDestinationId) { saveState = true }
+                                        launchSingleTop = true
+                                        restoreState = true
+                                    }
                                 }
-                            },
-                            icon = {
+                                .padding(vertical = 4.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(3.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .width(52.dp)
+                                    .height(32.dp)
+                                    .clip(RoundedCornerShape(50))
+                                    .background(
+                                        if (isSelected) MaterialTheme.colorScheme.primaryContainer
+                                        else Color.Transparent
+                                    ),
+                                contentAlignment = Alignment.Center
+                            ) {
                                 Icon(
                                     imageVector = tab.icon,
                                     contentDescription = tab.label,
-                                    modifier = Modifier.size(24.dp)
+                                    tint = if (isSelected) MaterialTheme.colorScheme.onPrimaryContainer
+                                           else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(22.dp)
                                 )
-                            },
-                            label = {
-                                Text(
-                                    tab.label,
-                                    maxLines = 1,
-                                    softWrap = false,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium
-                                )
-                            },
-                            colors = NavigationBarItemDefaults.colors(
-                                selectedIconColor       = MaterialTheme.colorScheme.onPrimaryContainer,
-                                selectedTextColor       = MaterialTheme.colorScheme.primary,
-                                indicatorColor          = MaterialTheme.colorScheme.primaryContainer,
-                                unselectedIconColor     = MaterialTheme.colorScheme.onSurfaceVariant,
-                                unselectedTextColor     = MaterialTheme.colorScheme.onSurfaceVariant,
+                            }
+                            Text(
+                                tab.label,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Visible,
+                                fontSize = 10.sp,
+                                lineHeight = 12.sp,
+                                letterSpacing = 0.sp,
+                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                                color = if (isSelected) MaterialTheme.colorScheme.primary
+                                        else MaterialTheme.colorScheme.onSurfaceVariant
                             )
-                        )
+                        }
                     }
                 }
             }

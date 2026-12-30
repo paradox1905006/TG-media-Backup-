@@ -3,15 +3,17 @@ TG × Media Backup is a privacy-focused media backup solution for Android. It tu
 Key features:
 
 * Folder-to-Topic organization: automatically creates a Telegram Forum Topic for every folder on your device, keeping the backup organized exactly like your phone.
-* Folder discovery: uses Android's MediaStore with standard media permissions (no All Files Access) to find every photo and video folder, and supports the system folder picker.
-* Automatic split-upload for large files: files over Telegram's upload limit are chunked, uploaded as a sequence, and reassembled and verified automatically on restore. This can be turned off in Settings.
+* Folder discovery: uses Android's MediaStore with standard media permissions (no All Files Access) to find every photo and video folder on the device.
+* Automatic split-upload for large files: the Bot API accepts 50 MB uploads but only about 20 MB downloads, so files larger than 18 MB are split into pieces of at most 18 MB, uploaded as a sequence, and reassembled and SHA-256-verified automatically on restore. This can be turned off in Settings.
 * SHA-256 deduplication: every file is hashed before upload, so moved or renamed files are recognized and not re-uploaded.
 * Organized restore: recreates the original folder structure from the Telegram Topic names when downloading media back to the device.
-* Cloud history sync: uploads the upload database (file names, folder names, sizes, hashes, Telegram file IDs) to the Telegram group as a pinned message, so switching phones only needs a "Restore History" step. It is encrypted only when file encryption is turned on in Settings; otherwise it is plain JSON.
+* Cloud history sync: uploads the upload database (file names, folder names, sizes, hashes, Telegram file IDs) to the Telegram group as a pinned message, so switching phones only needs a "Restore History" step. It is encrypted only when file encryption is turned on in Settings; otherwise it is plain JSON. Telegram only exposes the latest pinned message, so with several phones in one group you may need to pin your own phone's latest backup message before restoring.
 * Migrate to a new bot: if a bot token is ever revoked or lost, recover everything under a new bot without needing the old token.
 * Dedicated music section: browse the device's audio library, play tracks inline, and toggle music backup per track.
 * Background engine: powered by Android WorkManager, with automatic network retries and Wi-Fi/battery constraints.
-* Security: Telegram credentials are stored encrypted with AES-256-GCM via the Android Keystore, and the cloud database backup never contains the bot token, chat ID, or encryption key. File encryption (AES-256-GCM) is OFF by default, so media is uploaded to Telegram unencrypted unless you enable it in Settings. The optional Local Backup export in Settings writes your bot token, chat ID and encryption key in plain text to the file you choose, so keep that file safe.
-* Appearance: Material 3 design with Material You dynamic colors (Android 12+), plus system/light/dark theme.
+* Security: Telegram credentials are stored encrypted with AES-256-GCM via the Android Keystore, and the cloud database backup never contains the bot token, chat ID, or encryption key. File encryption (AES-256-GCM) is OFF by default, so media is uploaded to Telegram unencrypted unless you enable it in Settings. If you enable it, back up the encryption key (view/copy it in Settings): on a new phone the same key must be entered before restoring, and without it encrypted files cannot be decrypted. The optional Local Backup export in Settings writes your bot token, chat ID and encryption key in plain text to the file you choose, so keep that file safe.
+* Multi-device: set a Device name in Settings on each phone and topics are created per device in the same group, with separate cloud history per device.
+Built-in gallery: Timeline and Albums views, Favorites, a Recycle Bin (restore, empty, or permanent delete; 30-day retention), and a duplicate finder.
+Appearance: Material 3 design with Material You dynamic colors (Android 12+), system/light/dark/AMOLED theme modes, and three colour styles.
 
-This app requires a Telegram bot token and a Telegram group with Forum Topics enabled, which the user creates and controls themselves. No third-party server is involved; all data goes directly to the user's own Telegram group.
+This app requires a Telegram bot token and a Telegram group with Forum Topics enabled, which the user creates and controls themselves. The bot must be a group admin with Post Messages, Manage Topics, Delete Messages and Pin Messages permissions. No third-party server is involved; all data goes directly to the user's own Telegram group.

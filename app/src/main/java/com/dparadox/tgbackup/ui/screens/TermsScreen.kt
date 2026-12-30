@@ -169,7 +169,7 @@ fun TermsScreen(viewModel: MainViewModel, onAccepted: () -> Unit) {
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(56.dp),
-                    shape = RoundedCornerShape(18.dp),
+                    shape = RoundedCornerShape(22.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = Primary,
                         contentColor = MaterialTheme.colorScheme.onPrimary
@@ -178,7 +178,7 @@ fun TermsScreen(viewModel: MainViewModel, onAccepted: () -> Unit) {
                 ) {
                     Icon(Icons.Default.CheckCircle, null, modifier = Modifier.size(20.dp))
                     Spacer(Modifier.width(10.dp))
-                    Text("I Agree — Let's Go", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                    Text("I Agree — Let's Go", fontWeight = FontWeight.SemiBold, fontSize = 15.sp, maxLines = 1, softWrap = false)
                 }
 
                 Text(
@@ -208,7 +208,7 @@ private fun TermsCard(
     Box(
         Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(24.dp))
+            .clip(RoundedCornerShape(28.dp))
             .background(MaterialTheme.colorScheme.surfaceContainer)
     ) {
         Column(Modifier.padding(20.dp)) {

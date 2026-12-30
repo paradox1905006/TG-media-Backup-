@@ -4,15 +4,22 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.paging.PagingData
 import androidx.paging.cachedIn
+import com.dparadox.tgbackup.data.UploadedFileDao
 import com.dparadox.tgbackup.gallery.data.GalleryRepository
 import com.dparadox.tgbackup.gallery.model.MediaItem
 import com.dparadox.tgbackup.gallery.model.TimelineItem
 import dagger.hilt.android.lifecycle.HiltViewModel
 import android.content.IntentSender
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import javax.inject.Inject
 
@@ -22,8 +29,25 @@ import javax.inject.Inject
  */
 @HiltViewModel
 class GalleryGridViewModel @Inject constructor(
-    private val galleryRepository: GalleryRepository
+    private val galleryRepository: GalleryRepository,
+    uploadedFileDao: UploadedFileDao
 ) : ViewModel() {
+
+    /**
+     * Local paths (content URIs) already backed up to Telegram — drives the
+     * grid badge. Mapping runs off the main thread and the Room query is only
+     * collected while a grid is actually observing it.
+     */
+    val backedUpPaths: StateFlow<Set<String>> =
+        uploadedFileDao.getAllRecords()
+            .map { records ->
+                records.asSequence()
+                    .filter { it.status == "success" && it.filePath.isNotEmpty() }
+                    .map { it.filePath }
+                    .toSet()
+            }
+            .flowOn(Dispatchers.Default)
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptySet())
 
     val pagingTimeline: Flow<PagingData<TimelineItem>> = galleryRepository.pagingTimeline()
         .cachedIn(viewModelScope)
@@ -57,12 +81,23 @@ class GalleryGridViewModel @Inject constructor(
         refreshMedia()
     }
 
+    private var refreshJob: Job? = null
+    private var refreshQueued = false
+
     fun refreshMedia() {
-        viewModelScope.launch {
+        if (refreshJob?.isActive == true) {
+            // One follow-up run is enough; do not stack full rescans.
+            refreshQueued = true
+            return
+        }
+        refreshJob = viewModelScope.launch {
             _isSyncing.value = true
             try {
-                galleryRepository.syncMediaStore()
-                galleryRepository.purgeExpiredTrash()
+                do {
+                    refreshQueued = false
+                    galleryRepository.syncMediaStore()
+                    galleryRepository.purgeExpiredTrash()
+                } while (refreshQueued)
             } finally {
                 _isSyncing.value = false
             }
@@ -121,6 +156,32 @@ class GalleryGridViewModel @Inject constructor(
     fun batchFavorite(ids: List<Long>) {
         viewModelScope.launch {
             galleryRepository.setFavorite(ids, true)
+            exitSelectionMode()
+        }
+    }
+
+    fun batchUnfavorite(ids: List<Long>) {
+        viewModelScope.launch {
+            galleryRepository.setFavorite(ids, false)
+            exitSelectionMode()
+        }
+    }
+
+    fun emptyTrash() {
+        viewModelScope.launch {
+            val intent = galleryRepository.emptyTrash()
+            if (intent != null) {
+                _pendingDeleteIntent.value = intent
+            } else {
+                refreshMedia()
+            }
+            exitSelectionMode()
+        }
+    }
+
+    fun restoreAllFromTrash() {
+        viewModelScope.launch {
+            galleryRepository.restoreAllFromTrash()
             exitSelectionMode()
         }
     }

@@ -3,6 +3,7 @@ package com.dparadox.tgbackup.di
 import android.content.Context
 import com.dparadox.tgbackup.data.AppDatabase
 import com.dparadox.tgbackup.gallery.db.dao.AlbumDao
+import com.dparadox.tgbackup.data.UploadedFileDao
 import com.dparadox.tgbackup.gallery.db.dao.MediaItemDao
 import dagger.Module
 import dagger.Provides
@@ -30,4 +31,7 @@ object AppModule {
 
     @Provides
     fun provideAlbumDao(db: AppDatabase): AlbumDao = db.albumDao()
+
+    @Provides
+    fun provideUploadedFileDao(db: AppDatabase): UploadedFileDao = db.uploadedFileDao()
 }

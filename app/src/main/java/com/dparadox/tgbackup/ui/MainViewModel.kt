@@ -10,7 +10,9 @@ import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.PeriodicWorkRequestBuilder
+import androidx.work.WorkInfo
 import androidx.work.WorkManager
+import androidx.work.workDataOf
 import com.dparadox.tgbackup.data.DbBackupManager
 import com.dparadox.tgbackup.data.AppDatabase
 import com.dparadox.tgbackup.data.SelectedMedia
@@ -23,7 +25,11 @@ import com.dparadox.tgbackup.worker.DatabaseBackupWorker
 import com.dparadox.tgbackup.worker.DownloadWorker
 import com.dparadox.tgbackup.worker.SyncWorker
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.debounce
@@ -40,11 +46,99 @@ import android.os.Environment
 import android.content.ContentUris
 import android.provider.MediaStore
 import android.media.MediaPlayer
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.util.Log
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
 
+    companion object {
+        /**
+         * C6: every one-time mutating job (manual sync, restore download,
+         * bot migration) shares this single unique-work name, so WorkManager
+         * itself serializes them — they can never run at the same time.
+         * The kind of work is carried in a tag (below) so the UI can still
+         * tell sync apart from download inside the shared chain.
+         * Periodic work keeps its own names: WorkManager cannot append
+         * one-time work to a periodic request, and reusing the name would
+         * cancel/replace the periodic schedule. Periodic overlap is instead
+         * prevented by the busy-checks before enqueueing and by the
+         * dashboard observing periodic work as "syncing" (H24).
+         */
+        const val MUTATING_WORK = "tg_mutating_work"
+        const val PERIODIC_SYNC_WORK = "tg_periodic_sync"
+        const val PERIODIC_DB_WORK = "tg_db_backup"
+        const val TAG_SYNC = "tg_kind_sync"
+        const val TAG_DOWNLOAD = "tg_kind_download"
+        const val TAG_MIGRATION = "tg_kind_migration"
+        /** Input-data key carrying the exact hashes a restore should download. */
+        const val KEY_DOWNLOAD_HASHES = "download_hashes"
+        /** Bot API getFile ceiling: non-split records above this cannot be restored in-app. */
+        const val RESTORE_DOWNLOAD_LIMIT_BYTES = 20L * 1024L * 1024L
+    }
+
     val settings = SettingsManager(application)
+
+    /**
+     * Bumped whenever credentials / device name / encryption key change
+     * underneath the UI (save, import, migration), so Settings can refresh
+     * its local field state instead of showing stale values.
+     */
+    private val _settingsVersion = MutableStateFlow(0)
+    val settingsVersion: StateFlow<Int> = _settingsVersion
+
+    /** Re-read every settings-backed flow; optionally notify field-state holders. */
+    fun refreshSettingsState(notifyFields: Boolean = false) {
+        _fullDeviceSyncEnabled.value = settings.fullDeviceSyncEnabled
+        _encryptionEnabled.value = settings.encryptionEnabled
+        _watchedFolderUris.value = settings.watchedFolderUris
+        _watchedMusicFolders.value = settings.watchedMusicFolders.toSet()
+        _includeMusicBackup.value = settings.includeMusicBackup
+        _autoBackupMusicEnabled.value = settings.autoBackupMusicEnabled
+        _syncPaused.value = settings.syncPaused
+        _restorePaused.value = settings.restorePaused
+        if (notifyFields) _settingsVersion.value += 1
+    }
+
+    // ── Encryption key (C2) ───────────────────────────────────────────────
+    // The key is the ONLY way to decrypt encrypted backups on a new phone.
+    // It must be viewable/copyable here and enterable from the old device.
+
+    fun currentEncryptionKey(): String = settings.getEncryptionKey()
+
+    /** Returns an error message, or null on success. */
+    fun importEncryptionKey(raw: String): String? {
+        val key = raw.trim()
+        if (key.length < 32) return "Key is too short. Paste the full key from your old device (at least 32 characters)."
+        if (key.any { it.isWhitespace() }) return "Key must not contain spaces. Paste it exactly as shown on your old device."
+        if (key.length > 256) return "Key is too long to be valid."
+        if (key == settings.getEncryptionKey()) return "That is already the current key."
+        // setEncryptionKey may report rejection with a Boolean; accept either shape.
+        val result: Any = settings.setEncryptionKey(key)
+        if (result == false) return "That key was rejected as invalid."
+        if (settings.getEncryptionKey() != key) return "Key could not be saved."
+        refreshSettingsState(notifyFields = true)
+        return null
+    }
+
+    /**
+     * Save the multi-device name. A change invalidates cached topic IDs and
+     * snapshot tracking (C5): topics/snapshots are named per device, so the
+     * old cache must not be reused under the new name.
+     */
+    fun saveDeviceName(raw: String) {
+        val before = settings.deviceName
+        settings.deviceName = raw
+        if (settings.deviceName != before) {
+            settings.invalidateForCredentialChange()
+            refreshSettingsState(notifyFields = true)
+            Toast.makeText(
+                getApplication(),
+                "Device name saved. New topics will be created for this device.",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
     private val db = AppDatabase.getInstance(application)
     private val dao = db.uploadedFileDao()
     private val selectedDao = db.selectedMediaDao()
@@ -104,7 +198,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _darkModeEnabled.value = enabled
     }
 
-    // 0 = follow system, 1 = light, 2 = dark
+    // 0 = follow system, 1 = light, 2 = dark, 3 = AMOLED
     private val _themeMode = MutableStateFlow(settings.themeMode)
     val themeMode: StateFlow<Int> = _themeMode
 
@@ -119,6 +213,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setDynamicColorEnabled(enabled: Boolean) {
         settings.dynamicColorEnabled = enabled
         _dynamicColorEnabled.value = enabled
+    }
+
+    // 0 = Calm Premium, 1 = Material You Soft, 2 = Clean Pro
+    private val _colorStyle = MutableStateFlow(settings.colorStyle)
+    val colorStyle: StateFlow<Int> = _colorStyle
+
+    fun setColorStyle(style: Int) {
+        settings.colorStyle = style
+        _colorStyle.value = style.coerceIn(0, 2)
     }
 
     // ── Music backup ───────────────────────────────────────────────────────
@@ -173,7 +276,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     )
 
     init {
-        scheduleDbBackup()
+        // H3: (re)schedule periodic sync + DB backup on every app start, so a
+        // fresh install with auto-sync default-on actually syncs, and a
+        // schedule lost to an app-data clear / OEM kill is recreated.
+        ensureSchedules()
         // Dispatchers.Default: viewModelScope.launch defaults to Main.immediate, which
         // meant the forEach loop in updateStorageStats() ran on the UI thread on every
         // single history emission (once per uploaded file during a sync). For a large
@@ -289,15 +395,126 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return fileSyncEngine.getThumbnailForFolder(folderName)
     }
 
-    suspend fun getMediaForFolder(folderName: String?): List<FileSyncEngine.MediaFile> {
-        return withContext(Dispatchers.IO) {
-            fileSyncEngine.scanAllMedia(
-                limitToFolder = folderName,
-                dbLookup = { size, mod -> dao.findHashBySizeAndDate(size, mod) }
+    /**
+     * C14: folder contents WITHOUT hashing. The grid renders immediately;
+     * hashes (needed only for the selected/backup checkmarks) are filled in
+     * afterwards by [hashFolderMedia]. Previously scanAllMedia hashed every
+     * photo/video before the screen could show anything.
+     * MediaFile.hash is "" until hashed.
+     */
+    suspend fun getMediaForFolderFast(folderName: String?): List<FileSyncEngine.MediaFile> =
+        withContext(Dispatchers.IO) {
+            val collections = listOf(
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                MediaStore.Images.Media.INTERNAL_CONTENT_URI,
+                MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                MediaStore.Video.Media.INTERNAL_CONTENT_URI
             )
+            val projection = arrayOf(
+                MediaStore.MediaColumns._ID,
+                MediaStore.MediaColumns.DISPLAY_NAME,
+                MediaStore.MediaColumns.MIME_TYPE,
+                MediaStore.MediaColumns.SIZE,
+                MediaStore.MediaColumns.DATE_MODIFIED,
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q)
+                    MediaStore.MediaColumns.RELATIVE_PATH else MediaStore.MediaColumns.DATA
+            )
+            val results = mutableListOf<FileSyncEngine.MediaFile>()
+            val seen = mutableSetOf<Uri>()
+            for (collection in collections) {
+                try {
+                    getApplication<Application>().contentResolver.query(
+                        collection, projection, null, null,
+                        "${MediaStore.MediaColumns.DATE_MODIFIED} DESC"
+                    )?.use { cursor ->
+                        val idCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
+                        val nameCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DISPLAY_NAME)
+                        val mimeCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.MIME_TYPE)
+                        val sizeCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.SIZE)
+                        val modCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DATE_MODIFIED)
+                        val folderCol = cursor.getColumnIndexOrThrow(
+                            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q)
+                                MediaStore.MediaColumns.RELATIVE_PATH else MediaStore.MediaColumns.DATA
+                        )
+                        while (cursor.moveToNext()) {
+                            val uri = ContentUris.withAppendedId(collection, cursor.getLong(idCol))
+                            if (!seen.add(uri)) continue
+                            val rawFolder = cursor.getString(folderCol) ?: ""
+                            var folder = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                                rawFolder.trim('/')
+                            } else {
+                                rawFolder.substringBeforeLast('/').substringAfterLast('/')
+                            }
+                            if (folder.isBlank()) folder = "Root"
+                            if (folderName != null && folder != folderName) continue
+                            results += FileSyncEngine.MediaFile(
+                                uri = uri,
+                                displayName = cursor.getString(nameCol) ?: "unknown",
+                                mimeType = cursor.getString(mimeCol) ?: "application/octet-stream",
+                                sizeBytes = cursor.getLong(sizeCol),
+                                dateModified = cursor.getLong(modCol),
+                                hash = "",
+                                folderName = folder
+                            )
+                        }
+                    }
+                } catch (e: Exception) {
+                    Log.e("MainViewModel", "Folder scan failed for $collection", e)
+                }
+            }
+            results.sortedByDescending { it.dateModified }
+        }
+
+    /**
+     * Fill in hashes for a list from [getMediaForFolderFast] in the
+     * background, reporting progress in batches. Cancellable: leaving the
+     * screen cancels the caller's coroutine and stops the hashing.
+     */
+    suspend fun hashFolderMedia(
+        media: List<FileSyncEngine.MediaFile>,
+        onUpdate: (List<FileSyncEngine.MediaFile>) -> Unit
+    ) {
+        if (media.isEmpty()) return
+        val working = media.toMutableList()
+        withContext(Dispatchers.IO) {
+            working.indices.forEach { i ->
+                currentCoroutineContext().ensureActive()
+                val item = working[i]
+                if (item.hash.isEmpty()) {
+                    val hash = try {
+                        fileSyncEngine.getFileHash(item.uri, item.sizeBytes, item.dateModified)
+                    } catch (e: Exception) { null }
+                    if (!hash.isNullOrEmpty()) working[i] = item.copy(hash = hash)
+                }
+                if (i % 30 == 29 || i == working.lastIndex) {
+                    val snapshot = working.toList()
+                    withContext(Dispatchers.Main) { onUpdate(snapshot) }
+                }
+            }
         }
     }
 
+    /** Toggle selection for a grid item, hashing it on demand if needed. */
+    fun toggleMediaSelectedFor(media: FileSyncEngine.MediaFile) {
+        if (media.hash.isNotEmpty()) {
+            toggleMediaSelected(media.hash)
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val hash = try {
+                fileSyncEngine.getFileHash(media.uri, media.sizeBytes, media.dateModified)
+            } catch (e: Exception) { null }
+            if (hash.isNullOrEmpty()) {
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(getApplication(), "Could not read that file to select it.", Toast.LENGTH_SHORT).show()
+                }
+            } else {
+                toggleMediaSelected(hash)
+            }
+        }
+    }
+
+    /** H10: SAF custom folder, wired from the Folders screen picker. */
     fun addCustomFolder(uri: android.net.Uri) {
         val context = getApplication<android.app.Application>()
         try {
@@ -307,14 +524,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
             val current = settings.watchedFolderUris.toMutableList()
             val uriStr = uri.toString()
-            if (!current.contains(uriStr)) {
+            if (current.contains(uriStr)) {
+                Toast.makeText(context, "That folder is already added.", Toast.LENGTH_SHORT).show()
+            } else {
                 current.add(uriStr)
                 settings.watchedFolderUris = current
                 _watchedFolderUris.value = current
-                refreshFolders()
+                Toast.makeText(
+                    context,
+                    "Custom folder added. It will be included in the next backup.",
+                    Toast.LENGTH_LONG
+                ).show()
             }
         } catch (e: Exception) {
             Toast.makeText(context, "Failed to add folder: ${e.message}", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    fun removeCustomFolder(uriStr: String) {
+        val current = settings.watchedFolderUris.toMutableList()
+        if (current.remove(uriStr)) {
+            settings.watchedFolderUris = current
+            _watchedFolderUris.value = current
+            try {
+                getApplication<Application>().contentResolver.releasePersistableUriPermission(
+                    Uri.parse(uriStr),
+                    android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            } catch (_: Exception) { /* permission may already be gone */ }
         }
     }
 
@@ -335,74 +572,195 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     data class ValidationResult(val ok: Boolean, val message: String)
 
+    fun clearValidationResult() {
+        _validationResult.value = null
+    }
+
     fun validateAndSaveCredentials(botToken: String, chatId: String) {
         viewModelScope.launch {
             _isValidating.value = true
             _validationResult.value = null
+            val formattedChatId = telegramApi.formatChatId(chatId)
             val result = withContext(Dispatchers.IO) {
                 try {
                     val username = telegramApi.getMe(botToken)
                     val chat = telegramApi.getChat(botToken, chatId)
+                    val type = chat.optString("type", "")
                     val isForum = chat.optBoolean("is_forum", false)
-                    
-                    telegramApi.sendTestMessage(botToken, chatId)
-                    
-                    if (!isForum) {
-                        ValidationResult(ok = true, message = "Connected as @$username. NOTE: Topics/Forum mode is NOT enabled in this group. Folders will not be organized.")
+
+                    // H13: a channel (or a private chat) cannot hold forum
+                    // topics and is not a supported backup target. Fail here
+                    // instead of silently "succeeding" into a broken setup.
+                    // Note: the Bot API exposes no call in this app to read
+                    // the bot's own admin rights, so Manage Topics / Pin /
+                    // Delete rights are spelled out for manual checking;
+                    // the test message below at least proves Post rights.
+                    if (type == "channel" || type == "private") {
+                        ValidationResult(
+                            ok = false,
+                            message = "This chat is a $type. Use a Telegram group with Topics enabled, " +
+                                "and add the bot as admin with Post Messages, Manage Topics, " +
+                                "Pin Messages and Delete Messages permissions."
+                        )
                     } else {
-                        ValidationResult(ok = true, message = "Connected as @$username. Topics enabled! Your backup will be organized.")
+                        telegramApi.sendTestMessage(botToken, chatId)
+                        if (!isForum) {
+                            ValidationResult(
+                                ok = true,
+                                message = "Connected as @$username, but Topics (Forum mode) is NOT enabled " +
+                                    "in this group, so folders will not be organized and history backup " +
+                                    "index pinning may fail. Enable Topics in group settings and make the bot " +
+                                    "admin with Post Messages, Manage Topics, Pin Messages and Delete Messages."
+                            )
+                        } else {
+                            ValidationResult(
+                                ok = true,
+                                message = "Connected as @$username. Topics enabled. Please also confirm the bot " +
+                                    "is admin with Manage Topics, Pin Messages and Delete Messages " +
+                                    "permissions — without Pin Messages the backup index cannot be pinned for restore."
+                            )
+                        }
                     }
                 } catch (e: Exception) {
                     ValidationResult(ok = false, message = e.message ?: "Unknown error")
                 }
             }
             if (result.ok) {
+                val changed = settings.botToken != botToken || settings.chatId != formattedChatId
                 settings.botToken = botToken
-                settings.chatId   = telegramApi.formatChatId(chatId)
+                settings.chatId = formattedChatId
+                // C5: cached topic IDs / snapshot tracking belong to the old
+                // bot+chat. Reusing them can upload into wrong topics or
+                // index a message that belongs to the old group. The pinned
+                // index itself is always re-read from Telegram, never cached.
+                if (changed) settings.invalidateForCredentialChange()
+                refreshSettingsState(notifyFields = true)
+                // H3: first save (or a change) must arm the periodic jobs.
+                ensureSchedules()
             }
             _validationResult.value = result
-            _isValidating.value     = false
+            _isValidating.value = false
         }
     }
 
+    /** H3: arm both periodic jobs from current settings. Safe to call often. */
+    fun ensureSchedules() {
+        schedulePeriodicSync()
+        scheduleDbBackup()
+    }
+
     fun schedulePeriodicSync() {
-        if (!settings.autoSyncEnabled) {
-            workManager.cancelUniqueWork("tg_periodic_sync")
+        if (!settings.autoSyncEnabled || !settings.isConfigured()) {
+            workManager.cancelUniqueWork(PERIODIC_SYNC_WORK)
             return
         }
         val constraints = Constraints.Builder()
             .setRequiredNetworkType(if (settings.wifiOnly) NetworkType.UNMETERED else NetworkType.CONNECTED)
             .setRequiresBatteryNotLow(true)
             .build()
-        val request = PeriodicWorkRequestBuilder<SyncWorker>(settings.syncIntervalHours.toLong(), TimeUnit.HOURS, 15L, TimeUnit.MINUTES)
+        val request = PeriodicWorkRequestBuilder<SyncWorker>(
+            settings.syncIntervalHours.coerceIn(1, 168).toLong(), TimeUnit.HOURS, 15L, TimeUnit.MINUTES
+        )
             .setConstraints(constraints)
             .addTag("periodic")
+            .addTag(TAG_SYNC)
             .setBackoffCriteria(
                 androidx.work.BackoffPolicy.EXPONENTIAL,
                 androidx.work.WorkRequest.MIN_BACKOFF_MILLIS,
                 TimeUnit.MILLISECONDS
             )
             .build()
-        workManager.enqueueUniquePeriodicWork("tg_periodic_sync", ExistingPeriodicWorkPolicy.UPDATE, request)
+        workManager.enqueueUniquePeriodicWork(PERIODIC_SYNC_WORK, ExistingPeriodicWorkPolicy.UPDATE, request)
     }
 
     fun scheduleDbBackup() {
-        if (!settings.dbBackupEnabled) {
-            workManager.cancelUniqueWork("tg_db_backup")
+        if (!settings.dbBackupEnabled || !settings.isConfigured()) {
+            workManager.cancelUniqueWork(PERIODIC_DB_WORK)
             return
         }
-        val request = PeriodicWorkRequestBuilder<DatabaseBackupWorker>(settings.dbBackupIntervalHours.toLong(), TimeUnit.HOURS, 15L, TimeUnit.MINUTES)
+        // H3: DB-backup periodic previously had NO constraints and uploaded
+        // over mobile data even with Wi-Fi Only on.
+        val constraints = Constraints.Builder()
+            .setRequiredNetworkType(if (settings.wifiOnly) NetworkType.UNMETERED else NetworkType.CONNECTED)
+            .setRequiresBatteryNotLow(true)
             .build()
-        workManager.enqueueUniquePeriodicWork("tg_db_backup", ExistingPeriodicWorkPolicy.UPDATE, request)
+        val request = PeriodicWorkRequestBuilder<DatabaseBackupWorker>(
+            settings.dbBackupIntervalHours.coerceIn(1, 168).toLong(), TimeUnit.HOURS, 15L, TimeUnit.MINUTES
+        )
+            .setConstraints(constraints)
+            .addTag("periodic")
+            .build()
+        workManager.enqueueUniquePeriodicWork(PERIODIC_DB_WORK, ExistingPeriodicWorkPolicy.UPDATE, request)
+    }
+
+    // ── Shared mutating-work chain (C6) ───────────────────────────────────
+
+    /** Blocking WorkManager query — call only off the main thread. */
+    private fun unfinishedWork(name: String): List<WorkInfo> = try {
+        workManager.getWorkInfosForUniqueWork(name).get().filter { !it.state.isFinished }
+    } catch (e: Exception) {
+        Log.w("MainViewModel", "Work query failed for $name", e)
+        emptyList()
+    }
+
+    private fun mutatingBusy(): List<WorkInfo> = unfinishedWork(MUTATING_WORK)
+    private fun periodicSyncRunning(): Boolean =
+        unfinishedWork(PERIODIC_SYNC_WORK).any { it.state == WorkInfo.State.RUNNING }
+    private fun anyPeriodicRunning(): Boolean =
+        periodicSyncRunning() ||
+            unfinishedWork(PERIODIC_DB_WORK).any { it.state == WorkInfo.State.RUNNING }
+
+    private fun toast(message: String, long: Boolean = true) {
+        Toast.makeText(getApplication(), message, if (long) Toast.LENGTH_LONG else Toast.LENGTH_SHORT).show()
+    }
+
+    private fun isOnUnmeteredNetwork(): Boolean {
+        val cm = getApplication<Application>()
+            .getSystemService(android.content.Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return false
+        val network = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(network) ?: return false
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
     }
 
     fun syncNow() {
-        settings.syncPaused = false
-        _syncPaused.value = false
-        val constraints = Constraints.Builder().setRequiredNetworkType(if (settings.wifiOnly) NetworkType.UNMETERED else NetworkType.CONNECTED).build()
-        val request = OneTimeWorkRequestBuilder<SyncWorker>().setConstraints(constraints).build()
-        workManager.enqueueUniqueWork("tg_sync_now", ExistingWorkPolicy.REPLACE, request)
-        Toast.makeText(getApplication(), "Sync started...", Toast.LENGTH_SHORT).show()
+        if (!settings.isConfigured()) {
+            toast("Add your bot token and chat ID in Settings first.")
+            return
+        }
+        // H3: never fake a "Sync started" toast when Wi-Fi Only blocks it.
+        if (settings.wifiOnly && !isOnUnmeteredNetwork()) {
+            toast("Wi-Fi Only is on and no Wi-Fi (unmetered) connection is available. Sync was not started.")
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val busy = mutatingBusy()
+            when {
+                busy.any { TAG_SYNC in it.tags } -> withContext(Dispatchers.Main) {
+                    toast("A sync is already running or queued.")
+                }
+                busy.isNotEmpty() -> withContext(Dispatchers.Main) {
+                    toast("Another backup task (restore or migration) is running. Start sync again when it finishes.")
+                }
+                periodicSyncRunning() -> withContext(Dispatchers.Main) {
+                    toast("The scheduled auto-sync is already running.")
+                }
+                else -> {
+                    settings.syncPaused = false
+                    _syncPaused.value = false
+                    val constraints = Constraints.Builder()
+                        .setRequiredNetworkType(if (settings.wifiOnly) NetworkType.UNMETERED else NetworkType.CONNECTED)
+                        .build()
+                    val request = OneTimeWorkRequestBuilder<SyncWorker>()
+                        .setConstraints(constraints)
+                        .addTag(TAG_SYNC)
+                        .build()
+                    // KEEP: a second sync request while one is in the chain is pointless.
+                    workManager.enqueueUniqueWork(MUTATING_WORK, ExistingWorkPolicy.KEEP, request)
+                    withContext(Dispatchers.Main) { toast("Sync started...", long = false) }
+                }
+            }
+        }
     }
 
     // Holds the pending-restore file count while the confirmation dialog is
@@ -417,7 +775,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val count = dao.getAllRecordsSync().count { it.telegramFileId.isNotEmpty() || it.isSplit }
             withContext(Dispatchers.Main) {
                 if (count == 0) {
-                    Toast.makeText(getApplication(), "No files found in database to download. Sync or Restore first.", Toast.LENGTH_LONG).show()
+                    toast("No files found in database to download. Sync or Restore first.")
                 } else {
                     _restorePreviewCount.value = count
                 }
@@ -435,50 +793,154 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         downloadAll()
     }
 
-    fun downloadAll() {
+    /**
+     * C7: download exactly [selectedHashes] (or every downloadable record
+     * when null). Only those rows are marked pending — there is no global
+     * reset, so unselected folders and unrelated records are untouched.
+     * The hash list is also passed as input data so the worker can scope
+     * itself to the same set.
+     */
+    fun downloadAll(selectedHashes: Set<String>? = null) {
         viewModelScope.launch(Dispatchers.IO) {
-            val records = dao.getAllRecordsSync().filter { it.telegramFileId.isNotEmpty() || it.isSplit }
+            val all = dao.getAllRecordsSync().filter { it.telegramFileId.isNotEmpty() || it.isSplit }
+            val records = if (selectedHashes == null) all else all.filter { it.hash in selectedHashes }
             if (records.isEmpty()) {
                 withContext(Dispatchers.Main) {
-                    Toast.makeText(getApplication(), "No files found in database to download. Sync or Restore first.", Toast.LENGTH_LONG).show()
+                    toast("No files found in database to download. Sync or Restore first.")
                 }
                 return@launch
             }
-            dao.resetAllDownloadStatus()
+            val busy = mutatingBusy()
+            if (busy.any { TAG_DOWNLOAD in it.tags }) {
+                withContext(Dispatchers.Main) { toast("A restore is already running or queued.") }
+                return@launch
+            }
+            records.forEach { record ->
+                if (record.isDownloaded) dao.insert(record.copy(isDownloaded = false))
+            }
             settings.restorePaused = false
             _restorePaused.value = false
-            val request = OneTimeWorkRequestBuilder<DownloadWorker>().build()
-            workManager.enqueueUniqueWork("tg_download_all", ExistingWorkPolicy.REPLACE, request)
+            val constraints = Constraints.Builder()
+                .setRequiredNetworkType(if (settings.wifiOnly) NetworkType.UNMETERED else NetworkType.CONNECTED)
+                .build()
+            val requestBuilder = OneTimeWorkRequestBuilder<DownloadWorker>()
+                .setConstraints(constraints)
+                .addTag(TAG_DOWNLOAD)
+            // WorkManager Data is capped at 10 KB, so only pass the hash
+            // list when it fits (~100 hashes). The pending-row marking
+            // above is the primary scoping mechanism either way.
+            if (records.size <= 100) {
+                requestBuilder.setInputData(
+                    workDataOf(KEY_DOWNLOAD_HASHES to records.map { it.hash }.toTypedArray())
+                )
+            }
+            val request = requestBuilder.build()
+            // APPEND_OR_REPLACE: queue behind a running sync/migration
+            // instead of overlapping it or cancelling it.
+            workManager.enqueueUniqueWork(MUTATING_WORK, ExistingWorkPolicy.APPEND_OR_REPLACE, request)
             withContext(Dispatchers.Main) {
-                Toast.makeText(getApplication(), "Starting download of ${records.size} items...", Toast.LENGTH_SHORT).show()
+                if (busy.isNotEmpty() || anyPeriodicRunning()) {
+                    toast("Restore queued — it will start after the current backup task finishes.")
+                } else {
+                    toast("Starting download of ${records.size} items...", long = false)
+                }
             }
         }
     }
 
-    fun toggleSyncPause() {
-        settings.syncPaused = !settings.syncPaused
-        _syncPaused.value = settings.syncPaused
+    /** Honest pause: the running worker waits between files; nothing is cancelled. */
+    fun setSyncPaused(paused: Boolean) {
+        settings.syncPaused = paused
+        _syncPaused.value = paused
     }
 
-    fun toggleRestorePause() {
-        settings.restorePaused = !settings.restorePaused
-        _restorePaused.value = settings.restorePaused
+    fun toggleSyncPause() = setSyncPaused(!settings.syncPaused)
+
+    fun setRestorePaused(paused: Boolean) {
+        settings.restorePaused = paused
+        _restorePaused.value = paused
     }
 
-    fun pauseDownload() {
-        workManager.cancelUniqueWork("tg_download_all")
+    fun toggleRestorePause() = setRestorePaused(!settings.restorePaused)
+
+    /**
+     * H11: Stop really cancels the sync work (previously "Stop Sync" only
+     * toggled pause). Only sync-tagged work is cancelled — a queued restore
+     * or migration in the shared chain is left alone. A running periodic
+     * sync is cancelled and immediately rescheduled for its next interval.
+     */
+    fun stopSync() {
+        viewModelScope.launch(Dispatchers.IO) {
+            var cancelled = false
+            mutatingBusy().filter { TAG_SYNC in it.tags }.forEach {
+                workManager.cancelWorkById(it.id)
+                cancelled = true
+            }
+            if (periodicSyncRunning()) {
+                workManager.cancelUniqueWork(PERIODIC_SYNC_WORK)
+                schedulePeriodicSync()
+                cancelled = true
+            }
+            settings.syncPaused = false
+            _syncPaused.value = false
+            withContext(Dispatchers.Main) {
+                toast(if (cancelled) "Sync stopped." else "No sync was running.", long = false)
+            }
+        }
     }
 
-    val downloadWorkInfo = workManager.getWorkInfosForUniqueWorkFlow("tg_download_all")
+    /** Cancel only the restore download in the shared chain. */
+    fun cancelDownload() {
+        viewModelScope.launch(Dispatchers.IO) {
+            var cancelled = false
+            mutatingBusy().filter { TAG_DOWNLOAD in it.tags }.forEach {
+                workManager.cancelWorkById(it.id)
+                cancelled = true
+            }
+            settings.restorePaused = false
+            _restorePaused.value = false
+            withContext(Dispatchers.Main) {
+                toast(if (cancelled) "Restore cancelled." else "No restore was running.", long = false)
+            }
+        }
+    }
+
+    /** Legacy name kept for callers; now honestly cancels (see [cancelDownload]). */
+    fun pauseDownload() = cancelDownload()
+
+    private val mutatingWorkInfo = workManager.getWorkInfosForUniqueWorkFlow(MUTATING_WORK)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
-    val syncWorkInfo = workManager.getWorkInfosForUniqueWorkFlow("tg_sync_now")
+    val periodicSyncWorkInfo = workManager.getWorkInfosForUniqueWorkFlow(PERIODIC_SYNC_WORK)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val periodicDbWorkInfo = workManager.getWorkInfosForUniqueWorkFlow(PERIODIC_DB_WORK)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    /** Manual + periodic sync together, so the dashboard never offers
+     *  "Start Sync" while the scheduled sync is already running (H24). */
+    val syncWorkInfo: StateFlow<List<WorkInfo>> =
+        combine(mutatingWorkInfo, periodicSyncWorkInfo) { mutating, periodic ->
+            mutating.filter { TAG_SYNC in it.tags } + periodic
+        }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val downloadWorkInfo: StateFlow<List<WorkInfo>> = mutatingWorkInfo
+        .map { infos -> infos.filter { TAG_DOWNLOAD in it.tags } }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    /** True while any mutating/periodic backup task is unfinished. */
+    val isBackupBusy: StateFlow<Boolean> =
+        combine(mutatingWorkInfo, periodicSyncWorkInfo, periodicDbWorkInfo) { m, p, d ->
+            (m + p + d).any { !it.state.isFinished && it.state != WorkInfo.State.ENQUEUED } ||
+                m.any { !it.state.isFinished }
+        }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
 
     /** 0-100, or null while indeterminate/idle. Read from SyncWorker.setProgress(). */
     val syncProgressPercent: StateFlow<Int?> = syncWorkInfo
         .map { infos ->
-            val active = infos.firstOrNull { !it.state.isFinished } ?: return@map null
+            val active = infos.firstOrNull { it.state == WorkInfo.State.RUNNING }
+                ?: infos.firstOrNull { !it.state.isFinished && "periodic" !in it.tags }
+                ?: return@map null
             val current = active.progress.getInt(SyncWorker.KEY_PROGRESS_CURRENT, 0)
             val total = active.progress.getInt(SyncWorker.KEY_PROGRESS_TOTAL, 0)
             if (total <= 0) null else ((current * 100) / total).coerceIn(0, 100)
@@ -503,7 +965,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     val syncQueueSnapshot: StateFlow<SyncQueueSnapshot?> = syncWorkInfo
         .map { infos ->
-            val active = infos.firstOrNull { !it.state.isFinished } ?: return@map null
+            val active = infos.firstOrNull { it.state == WorkInfo.State.RUNNING }
+                ?: infos.firstOrNull { !it.state.isFinished && "periodic" !in it.tags }
+                ?: return@map null
             val phase = active.progress.getString(SyncWorker.KEY_PROGRESS_PHASE)
             if (phase != "uploading") return@map null
             val current = active.progress.getInt(SyncWorker.KEY_PROGRESS_CURRENT, 0)
@@ -524,55 +988,280 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun resetDatabase() {
         viewModelScope.launch(Dispatchers.IO) {
+            if (mutatingBusy().isNotEmpty() || anyPeriodicRunning()) {
+                withContext(Dispatchers.Main) {
+                    toast("Stop the running backup task before resetting the database.")
+                }
+                return@launch
+            }
+            // Clear split-part rows too, or orphaned chunks outlive history.
+            dao.getAllRecordsSync().forEach { filePartDao.deletePartsForHash(it.hash) }
             dao.deleteAll()
+            settings.resetSnapshotTracking()
+            withContext(Dispatchers.Main) { toast("Upload database reset.", long = false) }
+        }
+    }
+
+    /**
+     * History action for legacy 20-50 MB non-split records: those uploads
+     * exceed the Bot API download ceiling, so the app cannot restore them.
+     * Marking the record pending makes the next sync re-upload the local
+     * file (in split parts, when split-upload is on), after which it is
+     * restorable. The old Telegram message is left in the group.
+     */
+    fun markForReupload(record: UploadedFile) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val localExists = when {
+                record.filePath.isBlank() -> false
+                record.filePath.startsWith("content://") -> try {
+                    getApplication<Application>().contentResolver
+                        .openInputStream(Uri.parse(record.filePath))?.use { true } ?: false
+                } catch (e: Exception) { false }
+                else -> java.io.File(record.filePath).exists()
+            }
+            if (!localExists) {
+                withContext(Dispatchers.Main) {
+                    toast("The original file is no longer on this device, so it cannot be re-uploaded. " +
+                        "It can still be downloaded manually from the Telegram group.")
+                }
+                return@launch
+            }
+            filePartDao.deletePartsForHash(record.hash)
+            dao.insert(
+                record.copy(
+                    status = "pending",
+                    telegramMessageId = 0,
+                    telegramFileId = "",
+                    isSplit = false,
+                    isDownloaded = true
+                )
+            )
+            withContext(Dispatchers.Main) {
+                toast(
+                    if (settings.splitUploadEnabled)
+                        "Marked for re-backup. The next sync will re-upload it in restorable parts."
+                    else
+                        "Marked for re-backup, but Split-Upload is OFF in Settings — turn it on " +
+                            "or the re-upload will again be unrestorable in the app."
+                )
+            }
         }
     }
 
     // ── Backup & Restore ───────────────────────────────────────────────────
 
+    /**
+     * H6: local export now includes split flags + part maps (same keys as
+     * the cloud snapshot), so split files survive an export/import round
+     * trip. NOTE: this file contains the bot token, chat ID and encryption
+     * key in plain text by design — the UI warns about that.
+     */
     fun exportBackup(onResult: (String?) -> Unit) {
         viewModelScope.launch(Dispatchers.IO) {
             val result = try {
                 val records = dao.getAllRecordsSync()
                 val json = JSONObject()
                 val array = JSONArray()
-                records.forEach {
+                records.forEach { record ->
                     val obj = JSONObject()
-                    obj.put("h", it.hash); obj.put("s", it.status); obj.put("fid", it.telegramFileId)
-                    obj.put("mid", it.telegramMessageId); obj.put("sz", it.fileSize); obj.put("mt", it.mimeType)
-                    obj.put("name", it.fileName); obj.put("fold", it.folderName)
+                    obj.put("h", record.hash); obj.put("s", record.status); obj.put("fid", record.telegramFileId)
+                    obj.put("mid", record.telegramMessageId); obj.put("sz", record.fileSize); obj.put("mt", record.mimeType)
+                    obj.put("name", record.fileName); obj.put("fold", record.folderName)
+                    obj.put("split", record.isSplit)
+                    if (record.isSplit) {
+                        val partsArr = JSONArray()
+                        filePartDao.getPartsForHash(record.hash).forEach { part ->
+                            val po = JSONObject()
+                            po.put("pi", part.partIndex); po.put("tp", part.totalParts)
+                            po.put("mid", part.telegramMessageId); po.put("fid", part.telegramFileId)
+                            po.put("ps", part.partSize)
+                            partsArr.put(po)
+                        }
+                        obj.put("parts", partsArr)
+                    }
                     array.put(obj)
                 }
-                json.put("history", array); json.put("bot", settings.botToken); json.put("chat", settings.chatId); json.put("key", settings.getEncryptionKey())
+                json.put("version", 2)
+                json.put("history", array)
+                json.put("bot", settings.botToken)
+                json.put("chat", settings.chatId)
+                json.put("key", settings.getEncryptionKey())
+                if (settings.deviceName.isNotEmpty()) json.put("device", settings.deviceName)
                 json.toString()
-            } catch (e: Exception) { null }
+            } catch (e: Exception) {
+                Log.e("MainViewModel", "Export failed", e)
+                null
+            }
             withContext(Dispatchers.Main) { onResult(result) }
         }
     }
 
-    fun importBackup(jsonStr: String, onResult: (Boolean) -> Unit) {
+    /** H18: write the export off the main thread. */
+    fun exportBackupToUri(uri: Uri, onResult: (Boolean) -> Unit) {
+        exportBackup { data ->
+            if (data == null) {
+                onResult(false)
+                return@exportBackup
+            }
+            viewModelScope.launch(Dispatchers.IO) {
+                val ok = try {
+                    getApplication<Application>().contentResolver.openOutputStream(uri)?.use { out ->
+                        out.write(data.toByteArray(Charsets.UTF_8))
+                    } != null
+                } catch (e: Exception) {
+                    Log.e("MainViewModel", "Export write failed", e)
+                    false
+                }
+                withContext(Dispatchers.Main) { onResult(ok) }
+            }
+        }
+    }
+
+    /** What a parsed local-backup import would change — shown before applying (H7). */
+    data class ImportPreview(
+        val recordCount: Int,
+        val splitCount: Int,
+        val splitWithoutParts: Int,
+        val changesBot: Boolean,
+        val changesChat: Boolean,
+        val changesKey: Boolean,
+        val deviceName: String?
+    ) {
+        val changesCredentials: Boolean get() = changesBot || changesChat || changesKey
+    }
+
+    private class PendingImport(
+        val records: List<Pair<UploadedFile, List<FilePart>>>,
+        val botToken: String?,
+        val chatId: String?,
+        val encryptionKey: String?,
+        val deviceName: String?
+    )
+
+    private var pendingImport: PendingImport? = null
+
+    /**
+     * H6/H7/H18: read + FULLY validate an import file off the main thread
+     * before anything is overwritten. Nothing is applied until
+     * [confirmImport]; a crafted file can no longer silently redirect the
+     * app to another bot/chat. No temp copy is kept (H8).
+     */
+    fun previewImportFromUri(uri: Uri, onResult: (ImportPreview?) -> Unit) {
         viewModelScope.launch(Dispatchers.IO) {
-            val success = try {
-                val json = JSONObject(jsonStr)
-                val array = json.getJSONArray("history")
-                settings.botToken = json.optString("bot", settings.botToken)
-                settings.chatId = json.optString("chat", settings.chatId)
-                json.optString("key", "").let { if (it.isNotBlank()) settings.setEncryptionKey(it) }
-                for (i in 0 until array.length()) {
-                    val obj = array.getJSONObject(i)
-                    dao.insert(UploadedFile(
-                        hash = obj.getString("h"), filePath = "", fileName = obj.optString("name", "Imported"),
-                        fileSize = obj.optLong("sz", 0), uploadDate = System.currentTimeMillis(),
-                        telegramMessageId = obj.optLong("mid", 0), telegramFileId = obj.optString("fid", ""),
-                        status = obj.getString("s"), mimeType = obj.optString("mt", ""),
-                        folderName = obj.optString("fold", ""),
-                        dateModified = 0,
-                        isDownloaded = false
-                    ))
+            val preview = try {
+                val text = getApplication<Application>().contentResolver.openInputStream(uri)?.use { input ->
+                    input.bufferedReader(Charsets.UTF_8).readText()
+                } ?: throw Exception("Could not open that file.")
+                parseImport(text)
+            } catch (e: Exception) {
+                Log.e("MainViewModel", "Import preview failed", e)
+                pendingImport = null
+                withContext(Dispatchers.Main) {
+                    toast("Import failed: ${e.message ?: "invalid backup file"}")
+                }
+                null
+            }
+            withContext(Dispatchers.Main) { onResult(preview) }
+        }
+    }
+
+    /** Parse + validate; throws with a readable message on any problem. */
+    private fun parseImport(jsonStr: String): ImportPreview {
+        val json = JSONObject(jsonStr)
+        val array = json.optJSONArray("history")
+            ?: throw Exception("This file has no backup history in it.")
+
+        // Validate every record (and its parts) before touching settings/DB.
+        val records = mutableListOf<Pair<UploadedFile, List<FilePart>>>()
+        var splitWithoutParts = 0
+        for (i in 0 until array.length()) {
+            val (record, parts) = parseBackupEntry(array.getJSONObject(i))
+            if (record.isSplit && parts.isEmpty()) splitWithoutParts++
+            records += record to parts
+        }
+
+        val bot = json.optString("bot", "").trim().ifBlank { null }
+        if (bot != null && !bot.contains(':')) throw Exception("The bot token in this file looks invalid.")
+        val chat = json.optString("chat", "").trim().ifBlank { null }
+        if (chat != null && chat.removePrefix("-").any { !it.isDigit() }) {
+            throw Exception("The chat ID in this file looks invalid.")
+        }
+        val key = json.optString("key", "").trim().ifBlank { null }
+        if (key != null && (key.length < 32 || key.any { it.isWhitespace() })) {
+            throw Exception("The encryption key in this file looks invalid.")
+        }
+        val device = json.optString("device", "").trim().ifBlank { null }
+
+        pendingImport = PendingImport(records, bot, chat, key, device)
+        return ImportPreview(
+            recordCount = records.size,
+            splitCount = records.count { it.first.isSplit },
+            splitWithoutParts = splitWithoutParts,
+            changesBot = bot != null && bot != settings.botToken,
+            changesChat = chat != null && telegramApi.formatChatId(chat) != settings.chatId,
+            changesKey = key != null && key != settings.getEncryptionKey(),
+            deviceName = device
+        )
+    }
+
+    fun cancelImport() {
+        pendingImport = null
+    }
+
+    /** Apply a previewed import. Existing local records are never overwritten. */
+    fun confirmImport(onResult: (Boolean) -> Unit) {
+        val pending = pendingImport
+        pendingImport = null
+        if (pending == null) {
+            onResult(false)
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val ok = try {
+                val existing = dao.getAllRecordsSync().map { it.hash }.toSet()
+                var added = 0
+                pending.records.forEach { (record, parts) ->
+                    if (record.hash !in existing) {
+                        dao.insert(record.copy(isDownloaded = true))
+                        added++
+                    }
+                    if (parts.isNotEmpty() && filePartDao.countPartsForHash(record.hash) == 0) {
+                        filePartDao.insertAll(parts)
+                    }
+                }
+
+                var credentialsChanged = false
+                pending.botToken?.let {
+                    if (it != settings.botToken) { settings.botToken = it; credentialsChanged = true }
+                }
+                pending.chatId?.let {
+                    val formatted = telegramApi.formatChatId(it)
+                    if (formatted != settings.chatId) { settings.chatId = formatted; credentialsChanged = true }
+                }
+                pending.encryptionKey?.let {
+                    if (it != settings.getEncryptionKey()) settings.setEncryptionKey(it)
+                }
+                pending.deviceName?.let {
+                    if (SettingsManager.sanitizeDeviceName(it) != settings.deviceName) {
+                        settings.deviceName = it
+                        credentialsChanged = true
+                    }
+                }
+                // C5: topic/snapshot caches belong to the previous identity.
+                if (credentialsChanged) settings.invalidateForCredentialChange()
+                refreshSettingsState(notifyFields = true)
+                ensureSchedules()
+                withContext(Dispatchers.Main) {
+                    toast("Import complete: $added new record(s) added, " +
+                        "${pending.records.size - added} already present.")
                 }
                 true
-            } catch (e: Exception) { false }
-            withContext(Dispatchers.Main) { onResult(success) }
+            } catch (e: Exception) {
+                Log.e("MainViewModel", "Import failed", e)
+                withContext(Dispatchers.Main) { toast("Import failed: ${e.message}") }
+                false
+            }
+            withContext(Dispatchers.Main) { onResult(ok) }
         }
     }
 
@@ -587,6 +1276,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // and written to file_parts only for the folders the user actually selects.
     private var pendingCloudParts: Map<String, List<FilePart>> = emptyMap()
 
+    // ── Cross-device media restore (3.2.6) ────────────────────────────────
+    // Explicit "Restore from Other Device": the pinned index lists the
+    // other phones, the user picks one and its folders, and ONLY the media
+    // files download. The other device's history is never inserted or
+    // merged, no legacy key is imported from its snapshot, and this
+    // device's own index entry/history stay untouched. Full takeover of
+    // another phone's backup is done by setting the same Device name and
+    // using the normal own-restore paths instead.
+
+    /** Other devices from the pinned index; null = picker hidden. */
+    private val _otherDevices =
+        MutableStateFlow<List<DbBackupManager.IndexEntry>?>(null)
+    val otherDevices: StateFlow<List<DbBackupManager.IndexEntry>?> = _otherDevices
+
+    data class OtherDeviceFolders(
+        val device: String,
+        val folderCounts: Map<String, Int>
+    )
+
+    /** Folder picker for the chosen other device; null = hidden. */
+    private val _otherDeviceFolders = MutableStateFlow<OtherDeviceFolders?>(null)
+    val otherDeviceFolders: StateFlow<OtherDeviceFolders?> = _otherDeviceFolders
+
+    @Volatile private var otherRestoreBusy = false
+    private var pendingOtherDevice: String = ""
+    private var pendingOtherRecords: List<UploadedFile> = emptyList()
+    private var pendingOtherParts: Map<String, List<FilePart>> = emptyMap()
+
     /** Parses a single history entry from the DB-backup JSON into an UploadedFile
      *  plus (if it was a split upload) its list of FilePart chunks. The "split"
      *  and "parts" fields are written by [DbBackupManager.buildBackupJson] —
@@ -594,6 +1311,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      */
     private fun parseBackupEntry(obj: JSONObject): Pair<UploadedFile, List<FilePart>> {
         val hash = obj.getString("h")
+        require(hash.isNotBlank()) { "A backup record has an empty file hash." }
+        val status = obj.getString("s")
+        require(status in setOf("success", "failed", "too_large", "pending")) {
+            "A backup record has an unknown status: $status"
+        }
+        require(obj.optLong("sz", 0) >= 0) { "A backup record has a negative file size." }
         val isSplit = obj.optBoolean("split", false)
         val record = UploadedFile(
             hash = hash,
@@ -603,7 +1326,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             uploadDate = System.currentTimeMillis(),
             telegramMessageId = obj.optLong("mid", 0),
             telegramFileId = obj.optString("fid", ""),
-            status = obj.getString("s"),
+            status = status,
             mimeType = obj.optString("mt", ""),
             folderName = obj.optString("fold", "Root"),
             dateModified = 0,
@@ -624,123 +1347,184 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
         } else emptyList()
+        if (parts.isNotEmpty()) {
+            val total = parts.first().totalParts
+            require(total > 0 && parts.all { it.totalParts == total }) {
+                "Split parts for ${record.fileName} disagree on the part count."
+            }
+            require(parts.map { it.partIndex }.toSet() == (0 until total).toSet()) {
+                "Split parts for ${record.fileName} are incomplete or duplicated."
+            }
+            require(parts.all { it.telegramFileId.isNotBlank() }) {
+                "A split part for ${record.fileName} has no Telegram file ID."
+            }
+        }
         return record to parts
     }
 
     fun restoreFromCloud(onResult: (Boolean) -> Unit) {
         viewModelScope.launch(Dispatchers.IO) {
-            _isCloudSyncing.value = true
-            try {
-                val chat = telegramApi.getChat(settings.botToken, settings.chatId)
-                val pinned = chat.optJSONObject("pinned_message")
-                if (pinned != null) {
-                    val doc = pinned.optJSONObject("document")
-                    if (doc != null) {
-                        val bytes = telegramApi.downloadFile(settings.botToken, doc.getString("file_id"))
-                        val json = JSONObject(DbBackupManager.decodeDownloaded(bytes, settings))
-                        val array = json.getJSONArray("history")
-                        json.optString("key", "").let { if (it.isNotBlank()) settings.setEncryptionKey(it) }
-                        
-                        val records = mutableListOf<UploadedFile>()
-                        val partsMap = mutableMapOf<String, List<FilePart>>()
-                        val folderCounts = mutableMapOf<String, Int>()
-                        
-                        for (i in 0 until array.length()) {
-                            val obj = array.getJSONObject(i)
-                            val (record, parts) = parseBackupEntry(obj)
-                            records.add(record)
-                            if (parts.isNotEmpty()) partsMap[record.hash] = parts
-                            folderCounts[record.folderName] = (folderCounts[record.folderName] ?: 0) + 1
-                        }
-                        
-                        pendingCloudRecords = records
-                        pendingCloudParts = partsMap
-                        _cloudFolders.value = folderCounts
-                        _isCloudSyncing.value = false
-                    } else throw Exception("Pinned message is not a backup file.")
-                } else throw Exception("No pinned message found in the group. Use 'Push to Cloud' first.")
-            } catch (e: Exception) {
-                withContext(Dispatchers.Main) { 
-                    _isCloudSyncing.value = false
-                    Toast.makeText(getApplication(), "Restore failed: ${e.message}", Toast.LENGTH_LONG).show()
-                    onResult(false) 
+            if (mutatingBusy().isNotEmpty() || anyPeriodicRunning()) {
+                withContext(Dispatchers.Main) {
+                    toast("A backup task is running. Try restore again when it finishes.")
+                    onResult(false)
                 }
+                return@launch
             }
-        }
-    }
-
-    // One-tap DB-only restore: pulls the last pinned backup from Telegram and
-    // repopulates the local Room DB directly — no folder-select dialog, and no
-    // media is downloaded. Existing records are skipped by hash so this is safe
-    // to run repeatedly, and it will not overwrite locally newer entries.
-    fun restoreDbFromLastPin(onResult: (Boolean) -> Unit) {
-        viewModelScope.launch(Dispatchers.IO) {
             _isCloudSyncing.value = true
             try {
-                val chat = telegramApi.getChat(settings.botToken, settings.chatId)
-                val pinned = chat.optJSONObject("pinned_message")
-                    ?: throw Exception("No pinned message found in the group. Use 'Backup DB' first.")
-                val doc = pinned.optJSONObject("document")
-                    ?: throw Exception("Pinned message is not a backup file.")
-
-                val bytes = telegramApi.downloadFile(settings.botToken, doc.getString("file_id"))
+                // Discovery via the pinned backup index (legacy pinned
+                // snapshot still works). Multi-device: never pull another
+                // phone's snapshot.
+                val discovered = DbBackupManager.discoverOwnSnapshot(
+                    telegramApi, settings.botToken, settings.chatId, settings
+                )
+                val bytes = discovered.bytes
                 val json = JSONObject(DbBackupManager.decodeDownloaded(bytes, settings))
+                DbBackupManager.assertBackupBelongsToThisDevice(json, settings)
                 val array = json.getJSONArray("history")
-                json.optString("key", "").let { if (it.isNotBlank()) settings.setEncryptionKey(it) }
 
-                var restoredCount = 0
+                val records = mutableListOf<UploadedFile>()
+                val partsMap = mutableMapOf<String, List<FilePart>>()
+                val folderCounts = mutableMapOf<String, Int>()
+
+                // Parse/validate everything before applying anything.
                 for (i in 0 until array.length()) {
                     val obj = array.getJSONObject(i)
-                    val hash = obj.getString("h")
-                    // Skip anything already present locally so we never clobber
-                    // newer local state with an older cloud snapshot.
-                    if (dao.isHashUploaded(hash) != 0) continue
-
                     val (record, parts) = parseBackupEntry(obj)
-                    dao.insert(record) // isDownloaded = true here — DB-only restore; media stays un-downloaded on device until user restores it
-                    if (parts.isNotEmpty()) {
-                        filePartDao.deletePartsForHash(hash)
-                        filePartDao.insertAll(parts)
-                    }
-                    restoredCount++
+                    records.add(record)
+                    if (parts.isNotEmpty()) partsMap[record.hash] = parts
+                    folderCounts[record.folderName] = (folderCounts[record.folderName] ?: 0) + 1
                 }
 
-                withContext(Dispatchers.Main) {
-                    _isCloudSyncing.value = false
-                    Toast.makeText(getApplication(), "DB restored: $restoredCount record(s) added from last pin.", Toast.LENGTH_LONG).show()
-                    onResult(true)
+                // Legacy snapshots could carry a key; only accept a
+                // plausible one, and only after the parse succeeded.
+                json.optString("key", "").trim().let { key ->
+                    if (key.length >= 32 && key.none { it.isWhitespace() }) {
+                        settings.setEncryptionKey(key)
+                    }
                 }
+
+                pendingCloudRecords = records
+                pendingCloudParts = partsMap
+                _cloudFolders.value = folderCounts
+                _isCloudSyncing.value = false
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
                     _isCloudSyncing.value = false
-                    Toast.makeText(getApplication(), "DB restore failed: ${e.message}", Toast.LENGTH_LONG).show()
+                    toast("Restore failed: ${e.message}")
                     onResult(false)
                 }
             }
         }
     }
 
-    fun confirmCloudRestore(selectedFolders: Set<String>) {
+    // One-tap DB-only restore: pulls this device's snapshot (via the pinned
+    // backup index, or a legacy pinned snapshot) from Telegram and
+    // repopulates the local Room DB directly — no folder-select dialog, and no
+    // media is downloaded. Existing records are skipped by hash so this is safe
+    // to run repeatedly, and it will not overwrite locally newer entries.
+    fun restoreDbFromLastPin(onResult: (Boolean) -> Unit) {
         viewModelScope.launch(Dispatchers.IO) {
-            pendingCloudRecords.forEach { record ->
-                val shouldDownload = selectedFolders.contains(record.folderName)
-                dao.insert(record.copy(isDownloaded = !shouldDownload))
-                // Split files also need their chunk map written to file_parts,
-                // or DownloadWorker.getFilesToDownload() will never match this
-                // record (it requires isSplit=1 in the DB, not just in this
-                // in-memory copy) and the file silently never restores.
-                if (shouldDownload && record.isSplit) {
-                    pendingCloudParts[record.hash]?.let { parts ->
-                        filePartDao.deletePartsForHash(record.hash)
-                        filePartDao.insertAll(parts)
+            if (mutatingBusy().isNotEmpty() || anyPeriodicRunning()) {
+                withContext(Dispatchers.Main) {
+                    toast("A backup task is running. Try restore again when it finishes.")
+                    onResult(false)
+                }
+                return@launch
+            }
+            _isCloudSyncing.value = true
+            try {
+                val discovered = DbBackupManager.discoverOwnSnapshot(
+                    telegramApi, settings.botToken, settings.chatId, settings
+                )
+                val bytes = discovered.bytes
+                val json = JSONObject(DbBackupManager.decodeDownloaded(bytes, settings))
+                DbBackupManager.assertBackupBelongsToThisDevice(json, settings)
+                val array = json.getJSONArray("history")
+
+                // H14: parse/validate the whole snapshot first — a malformed
+                // entry must not leave a half-applied restore behind.
+                val parsed = (0 until array.length()).map { parseBackupEntry(array.getJSONObject(it)) }
+
+                json.optString("key", "").trim().let { key ->
+                    if (key.length >= 32 && key.none { it.isWhitespace() }) {
+                        settings.setEncryptionKey(key)
                     }
                 }
-            }
-            _cloudFolders.value = null
-            pendingCloudParts = emptyMap()
-            if (selectedFolders.isNotEmpty()) {
+
+                val existing = dao.getAllRecordsSync().map { it.hash }.toSet()
+                var restoredCount = 0
+                parsed.forEach { (record, parts) ->
+                    // Skip anything already present locally so we never clobber
+                    // newer local state with an older cloud snapshot.
+                    if (record.hash in existing) return@forEach
+                    dao.insert(record) // isDownloaded = true — DB-only restore; media downloads on request
+                    if (parts.isNotEmpty()) filePartDao.insertAll(parts)
+                    restoredCount++
+                }
+
                 withContext(Dispatchers.Main) {
-                    downloadAll()
+                    _isCloudSyncing.value = false
+                    toast("DB restored: $restoredCount record(s) added from cloud backup.")
+                    onResult(true)
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    _isCloudSyncing.value = false
+                    toast("DB restore failed: ${e.message}")
+                    onResult(false)
+                }
+            }
+        }
+    }
+
+    /**
+     * C7/H14: only the selected folders are marked for download; there is
+     * no global download reset. Split parts are persisted for EVERY record
+     * (selected or not) so unselected split files stay restorable later,
+     * and existing local rows are never overwritten by the snapshot.
+     */
+    fun confirmCloudRestore(selectedFolders: Set<String>) {
+        val records = pendingCloudRecords
+        val partsMap = pendingCloudParts
+        _cloudFolders.value = null
+        pendingCloudRecords = emptyList()
+        pendingCloudParts = emptyMap()
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val existingByHash = dao.getAllRecordsSync().associateBy { it.hash }
+                val toDownload = mutableSetOf<String>()
+                records.forEach { record ->
+                    val shouldDownload = record.folderName in selectedFolders
+                    val existing = existingByHash[record.hash]
+                    when {
+                        existing == null ->
+                            dao.insert(record.copy(isDownloaded = !shouldDownload))
+                        shouldDownload && existing.isDownloaded ->
+                            // Preserve the newer local row; only flip its
+                            // download flag so the worker picks it up.
+                            dao.insert(existing.copy(isDownloaded = false))
+                        else -> Unit // leave local state exactly as it is
+                    }
+                    // Parts always persist, selected or not.
+                    val parts = partsMap[record.hash].orEmpty()
+                    if (parts.isNotEmpty() && filePartDao.countPartsForHash(record.hash) == 0) {
+                        filePartDao.insertAll(parts)
+                    }
+                    if (shouldDownload) toDownload += record.hash
+                }
+                if (toDownload.isNotEmpty()) {
+                    withContext(Dispatchers.Main) { downloadAll(toDownload) }
+                } else {
+                    withContext(Dispatchers.Main) {
+                        toast("History saved. No folders were selected for download.", long = false)
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e("MainViewModel", "Cloud restore failed", e)
+                withContext(Dispatchers.Main) {
+                    toast("Restore failed: ${e.message}")
                 }
             }
         }
@@ -752,28 +1536,236 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         pendingCloudParts = emptyMap()
     }
 
+    /** Step 1: read the pinned index and list the other devices. */
+    fun browseOtherDevices() {
+        if (_isCloudSyncing.value || otherRestoreBusy) return
+        if (!settings.isConfigured()) {
+            toast("Add your bot token and chat ID in Settings first.")
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            if (mutatingBusy().isNotEmpty() || anyPeriodicRunning()) {
+                withContext(Dispatchers.Main) {
+                    toast("A backup task is running. Try again when it finishes.")
+                }
+                return@launch
+            }
+            _isCloudSyncing.value = true
+            try {
+                val others = DbBackupManager.listOtherDeviceEntries(
+                    telegramApi, settings.botToken, settings.chatId, settings
+                )
+                _otherDevices.value = others
+                _isCloudSyncing.value = false
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    _isCloudSyncing.value = false
+                    toast("Could not list other devices: ${e.message}")
+                }
+            }
+        }
+    }
+
+    /**
+     * Step 2: fetch the picked device's snapshot (only now, not for every
+     * device upfront) and show its folders with restorable-file counts.
+     * The snapshot is decoded with THIS phone's current key; a wrong or
+     * missing key fails here with a clear message and nothing is applied.
+     */
+    fun selectOtherDevice(entry: DbBackupManager.IndexEntry) {
+        if (_isCloudSyncing.value || otherRestoreBusy) return
+        viewModelScope.launch(Dispatchers.IO) {
+            if (mutatingBusy().isNotEmpty() || anyPeriodicRunning()) {
+                withContext(Dispatchers.Main) {
+                    toast("A backup task is running. Try again when it finishes.")
+                }
+                return@launch
+            }
+            _isCloudSyncing.value = true
+            try {
+                val discovered = DbBackupManager.fetchSnapshotForEntry(
+                    telegramApi, settings.botToken, settings.chatId, entry
+                )
+                val json = JSONObject(DbBackupManager.decodeDownloaded(discovered.bytes, settings))
+                // The snapshot must really belong to the picked device; a
+                // hand-edited index must not mislabel another phone's files.
+                val snapshotDevice = SettingsManager.sanitizeDeviceName(
+                    json.optString("device", "")
+                )
+                require(snapshotDevice.equals(entry.device, ignoreCase = true)) {
+                    "The backup index entry for \"${entry.device.ifEmpty { "Unnamed device" }}\" " +
+                        "points at a snapshot tagged \"${snapshotDevice.ifEmpty { "unnamed" }}\", " +
+                        "so it will not be used. Push a fresh backup from that phone " +
+                        "to repair the index."
+                }
+                // Deliberately NO legacy "key" import and NO history merge
+                // on this path — media files only.
+                val parsed = DbBackupManager.parseHistoryEntries(json)
+                val seen = mutableSetOf<String>()
+                val records = mutableListOf<UploadedFile>()
+                val partsMap = mutableMapOf<String, List<FilePart>>()
+                val folderCounts = mutableMapOf<String, Int>()
+                parsed.forEach { (record, parts) ->
+                    // Only files that can actually be downloaded count.
+                    val restorable = record.status == "success" &&
+                        if (record.isSplit) parts.isNotEmpty()
+                        else record.telegramFileId.isNotBlank()
+                    if (!restorable || !seen.add(record.hash)) return@forEach
+                    records.add(record)
+                    if (parts.isNotEmpty()) partsMap[record.hash] = parts
+                    folderCounts[record.folderName] =
+                        (folderCounts[record.folderName] ?: 0) + 1
+                }
+                if (records.isEmpty()) {
+                    withContext(Dispatchers.Main) {
+                        _isCloudSyncing.value = false
+                        toast(
+                            "No restorable files in the backup of " +
+                                "\"${entry.device.ifEmpty { "Unnamed device" }}\"."
+                        )
+                    }
+                    return@launch
+                }
+                pendingOtherDevice = entry.device
+                pendingOtherRecords = records
+                pendingOtherParts = partsMap
+                _otherDeviceFolders.value = OtherDeviceFolders(entry.device, folderCounts)
+                _isCloudSyncing.value = false
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    _isCloudSyncing.value = false
+                    toast("Could not read that device's backup: ${e.message}")
+                }
+            }
+        }
+    }
+
+    /**
+     * Step 3: queue the selected folders' media for download. The job is
+     * handed to DownloadWorker as an app-private file (never as Room
+     * history rows), so process death mid-download resumes from the job
+     * file and already-restored files are skipped by hash.
+     */
+    fun confirmOtherDeviceRestore(selectedFolders: Set<String>) {
+        if (otherRestoreBusy) return
+        val device = pendingOtherDevice
+        val selected = pendingOtherRecords.filter { it.folderName in selectedFolders }
+        if (selected.isEmpty()) {
+            toast("No folders were selected for download.", long = false)
+            return
+        }
+        val partsSubset = pendingOtherParts.filterKeys { hash ->
+            selected.any { it.hash == hash }
+        }
+        otherRestoreBusy = true
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                if (mutatingBusy().isNotEmpty() || anyPeriodicRunning()) {
+                    withContext(Dispatchers.Main) {
+                        toast("A backup task is running. Try again when it finishes.")
+                    }
+                    return@launch
+                }
+                val jobJson = DbBackupManager.buildBackupJson(selected, partsSubset, device)
+                val dir = getApplication<Application>().filesDir
+                val tmp = java.io.File(dir, DownloadWorker.JOB_FILE_NAME + ".tmp")
+                val job = java.io.File(dir, DownloadWorker.JOB_FILE_NAME)
+                tmp.writeText(jobJson, Charsets.UTF_8)
+                if (job.exists()) job.delete()
+                check(tmp.renameTo(job)) { "Could not save the restore job." }
+
+                settings.restorePaused = false
+                _restorePaused.value = false
+                val constraints = Constraints.Builder()
+                    .setRequiredNetworkType(
+                        if (settings.wifiOnly) NetworkType.UNMETERED else NetworkType.CONNECTED
+                    )
+                    .build()
+                val request = OneTimeWorkRequestBuilder<DownloadWorker>()
+                    .setConstraints(constraints)
+                    .addTag(TAG_DOWNLOAD)
+                    .setInputData(
+                        workDataOf(DownloadWorker.KEY_CROSS_DEVICE_JOB to true)
+                    )
+                    .build()
+                workManager.enqueueUniqueWork(
+                    MUTATING_WORK, ExistingWorkPolicy.APPEND_OR_REPLACE, request
+                )
+                clearOtherDevicePending()
+                val encryptedCount = selected.count { it.fileName.endsWith(".enc") }
+                withContext(Dispatchers.Main) {
+                    toast(
+                        "Restoring ${selected.size} file(s) from " +
+                            "\"${device.ifEmpty { "Unnamed device" }}\" — media only, " +
+                            "your history is unchanged." +
+                            if (encryptedCount > 0)
+                                " $encryptedCount encrypted file(s) will use this " +
+                                    "phone's current encryption key."
+                            else ""
+                    )
+                }
+            } catch (e: Exception) {
+                Log.e("MainViewModel", "Cross-device restore failed to start", e)
+                withContext(Dispatchers.Main) {
+                    toast("Restore failed to start: ${e.message}")
+                }
+            } finally {
+                otherRestoreBusy = false
+            }
+        }
+    }
+
+    /** Back from the folder picker to the device list. */
+    fun backToOtherDevices() {
+        _otherDeviceFolders.value = null
+        pendingOtherDevice = ""
+        pendingOtherRecords = emptyList()
+        pendingOtherParts = emptyMap()
+    }
+
+    fun cancelOtherDeviceRestore() {
+        clearOtherDevicePending()
+    }
+
+    private fun clearOtherDevicePending() {
+        _otherDevices.value = null
+        _otherDeviceFolders.value = null
+        pendingOtherDevice = ""
+        pendingOtherRecords = emptyList()
+        pendingOtherParts = emptyMap()
+    }
+
     fun backupToCloud(onResult: (Boolean) -> Unit) {
         viewModelScope.launch(Dispatchers.IO) {
+            // Manual DB push mutates the same snapshot state as sync /
+            // migration; never run it alongside them (C6).
+            if (mutatingBusy().isNotEmpty() || anyPeriodicRunning()) {
+                withContext(Dispatchers.Main) {
+                    toast("A backup task is running. Try again when it finishes.")
+                    onResult(false)
+                }
+                return@launch
+            }
             _isCloudSyncing.value = true
             try {
                 val pushed = com.dparadox.tgbackup.data.DbBackupManager.pushBackup(
                     telegramApi, settings, dao, filePartDao,
-                    captionPrefix = "☁️ Cloud Backup"
+                    captionPrefix = "Cloud Backup"
                 )
                 withContext(Dispatchers.Main) {
                     _isCloudSyncing.value = false
-                    Toast.makeText(
-                        getApplication(),
-                        if (pushed) "Backup pushed & pinned to Cloud!" else "Database unchanged since last backup — nothing to push.",
-                        Toast.LENGTH_SHORT
-                    ).show()
+                    toast(
+                        if (pushed) "Backup pushed and indexed in Cloud!"
+                        else "Database unchanged since last backup — nothing to push.",
+                        long = false
+                    )
                     onResult(true)
                 }
             } catch (e: Exception) {
-                withContext(Dispatchers.Main) { 
+                withContext(Dispatchers.Main) {
                     _isCloudSyncing.value = false
-                    Toast.makeText(getApplication(), "Cloud backup failed: ${e.message}", Toast.LENGTH_LONG).show()
-                    onResult(false) 
+                    toast("Cloud backup failed: ${e.message}")
+                    onResult(false)
                 }
             }
         }
@@ -781,7 +1773,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     // ── Migrate to New Bot ──────────────────────────────────────────────
     // Used when the old bot token was revoked/lost. Recovers the DB backup
-    // (auto-discovered from the group's pinned message, or manually
+    // (auto-discovered from the group's pinned backup index, or manually
     // imported) and re-links every file to the new bot via forwardMessage,
     // without ever needing the old bot's token. See MigrationWorker.
 
@@ -796,27 +1788,61 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      * Copies a user-picked backup .json file into app-private storage and
      * returns its path — used when auto-discovery can't find the old
      * backup (e.g. it wasn't pinned, or the group history is unavailable).
+     * H18: copy + validation happen off the main thread. The temp copy is
+     * deleted when migration finishes (see [startMigration]).
      */
-    fun importManualBackupFile(uri: Uri): String? {
-        return try {
-            val target = java.io.File(getApplication<Application>().filesDir, "manual_migration_import.json")
-            getApplication<Application>().contentResolver.openInputStream(uri)?.use { input ->
-                target.outputStream().use { output -> input.copyTo(output) }
-            } ?: return null
-            target.absolutePath
-        } catch (e: Exception) {
-            Toast.makeText(getApplication(), "Couldn't read that file: ${e.message}", Toast.LENGTH_LONG).show()
-            null
+    fun importManualBackupFileAsync(uri: Uri, onResult: (String?) -> Unit) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val path = try {
+                val text = getApplication<Application>().contentResolver.openInputStream(uri)?.use { input ->
+                    input.bufferedReader(Charsets.UTF_8).readText()
+                } ?: throw Exception("Could not open that file.")
+                // Validate before keeping a copy around.
+                val json = JSONObject(text)
+                require(json.optJSONArray("history") != null) {
+                    "This file has no backup history in it."
+                }
+                val target = java.io.File(
+                    getApplication<Application>().filesDir, "manual_migration_import.json"
+                )
+                target.writeText(text, Charsets.UTF_8)
+                target.absolutePath
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    toast("Couldn't use that file: ${e.message}")
+                }
+                null
+            }
+            withContext(Dispatchers.Main) { onResult(path) }
         }
     }
 
     fun startMigration(newBotToken: String, chatId: String, manualBackupPath: String?) {
         if (newBotToken.isBlank() || chatId.isBlank()) {
-            Toast.makeText(getApplication(), "Enter the new bot token and the group's chat ID first.", Toast.LENGTH_LONG).show()
+            toast("Enter the new bot token and the group's chat ID first.")
             return
         }
+        viewModelScope.launch(Dispatchers.IO) {
+            // C6: migration must never overlap sync/download, and must never
+            // be silently dropped or replace a running job either.
+            if (mutatingBusy().isNotEmpty() || anyPeriodicRunning()) {
+                withContext(Dispatchers.Main) {
+                    toast("Another backup task is running. Start migration when it finishes.")
+                }
+                return@launch
+            }
+            withContext(Dispatchers.Main) { startMigrationWork(newBotToken, chatId, manualBackupPath) }
+        }
+    }
+
+    private fun startMigrationWork(newBotToken: String, chatId: String, manualBackupPath: String?) {
         _migrationState.value = MigrationState(running = true)
 
+        // KNOWN WEAKNESS (H8): the new bot token travels in WorkManager
+        // inputData, which WorkManager persists unencrypted. Moving it to
+        // encrypted prefs needs a SettingsManager property + MigrationWorker
+        // change (outside this file set); the key name is kept so the
+        // worker contract is unchanged.
         val inputData = androidx.work.Data.Builder()
             .putString(com.dparadox.tgbackup.worker.MigrationWorker.KEY_NEW_BOT_TOKEN, newBotToken)
             .putString(com.dparadox.tgbackup.worker.MigrationWorker.KEY_CHAT_ID, chatId)
@@ -825,28 +1851,36 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         val request = OneTimeWorkRequestBuilder<com.dparadox.tgbackup.worker.MigrationWorker>()
             .setInputData(inputData)
+            .addTag(TAG_MIGRATION)
             .build()
 
-        workManager.enqueueUniqueWork("tg_migration", ExistingWorkPolicy.REPLACE, request)
-        Toast.makeText(getApplication(), "Migration started — you'll see progress in the notification.", Toast.LENGTH_SHORT).show()
+        // KEEP (not REPLACE): never cancel a running job to start migration.
+        workManager.enqueueUniqueWork(MUTATING_WORK, ExistingWorkPolicy.KEEP, request)
+        toast("Migration started — you'll see progress in the notification.", long = false)
 
         workManager.getWorkInfoByIdLiveData(request.id).observeForever(object : androidx.lifecycle.Observer<androidx.work.WorkInfo> {
             override fun onChanged(info: androidx.work.WorkInfo) {
                 if (info.state.isFinished) {
                     workManager.getWorkInfoByIdLiveData(request.id).removeObserver(this)
+                    // H8: the imported temp copy must not linger in filesDir.
+                    if (!manualBackupPath.isNullOrBlank()) {
+                        try { java.io.File(manualBackupPath).delete() } catch (_: Exception) {}
+                    }
                     when (info.state) {
                         androidx.work.WorkInfo.State.SUCCEEDED -> {
                             val migrated = info.outputData.getInt(com.dparadox.tgbackup.worker.MigrationWorker.KEY_RESULT_MIGRATED, 0)
                             val skipped  = info.outputData.getInt(com.dparadox.tgbackup.worker.MigrationWorker.KEY_RESULT_SKIPPED, 0)
                             _migrationState.value = MigrationState(running = false, migrated = migrated, skipped = skipped)
-                            Toast.makeText(getApplication(), "Migration complete — $migrated migrated, $skipped skipped.", Toast.LENGTH_LONG).show()
-                            schedulePeriodicSync()
-                            scheduleDbBackup()
+                            // Bot identity changed: drop old topic/snapshot caches (C5).
+                            settings.invalidateForCredentialChange()
+                            refreshSettingsState(notifyFields = true)
+                            toast("Migration complete — $migrated migrated, $skipped skipped.")
+                            ensureSchedules()
                         }
                         androidx.work.WorkInfo.State.FAILED -> {
                             val error = info.outputData.getString(com.dparadox.tgbackup.worker.MigrationWorker.KEY_RESULT_ERROR) ?: "Unknown error"
                             _migrationState.value = MigrationState(running = false, error = error)
-                            Toast.makeText(getApplication(), "Migration failed: $error", Toast.LENGTH_LONG).show()
+                            toast("Migration failed: $error")
                         }
                         else -> {
                             _migrationState.value = MigrationState(running = false, error = "Migration was cancelled.")
@@ -890,17 +1924,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private var mediaPlayer: MediaPlayer? = null
 
+    /** True while track hashes are still being filled in behind the list. */
+    private val _musicHashesLoading = MutableStateFlow(false)
+    val musicHashesLoading: StateFlow<Boolean> = _musicHashesLoading
+
+    private var musicLoadJob: Job? = null
+
+    /**
+     * C14: publish the track list first (no hashing), then fill hashes in
+     * the background in batches. Previously every track was hashed before
+     * the list appeared — minutes of spinner on a large library, every visit,
+     * even with music backup off.
+     */
     fun loadMusicTracks() {
         discoverMusicFolders()
-        viewModelScope.launch(Dispatchers.IO) {
+        musicLoadJob?.cancel()
+        musicLoadJob = viewModelScope.launch(Dispatchers.IO) {
             _isLoadingMusic.value = true
             try {
-                val backedUpPaths = dao.getAllRecordsSync()
-                    .filter { it.status == "success" }
-                    .map { it.filePath }
-                    .toSet()
+                val successRecords = dao.getAllRecordsSync().filter { it.status == "success" }
+                val backedUpPaths = successRecords.map { it.filePath }.toSet()
+                val backedUpHashes = successRecords.map { it.hash }.toSet()
 
-                val tracks = mutableListOf<MusicTrack>()
+                // (track, dateModifiedSeconds) — modified time is only
+                // needed for hashing, so it rides along outside the UI model.
+                val pending = mutableListOf<Pair<MusicTrack, Long>>()
                 val projection = arrayOf(
                     MediaStore.Audio.Media._ID,
                     MediaStore.Audio.Media.TITLE,
@@ -951,15 +1999,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         } else {
                             rawFolder.substringBeforeLast('/').substringAfterLast('/')
                         }).ifBlank { "Root" }
-                        // Same hash the sync worker computes, so a track checked here
-                        // for selective backup is recognized as "selected" during sync.
-                        val hash = try {
-                            fileSyncEngine.getFileHash(uri, size, modified) { s, m -> dao.findHashBySizeAndDate(s, m) }
-                        } catch (e: Exception) {
-                            null
-                        }
 
-                        tracks += MusicTrack(
+                        pending += MusicTrack(
                             mediaStoreId = id,
                             uri = uri,
                             title = title,
@@ -969,16 +2010,69 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             sizeBytes = size,
                             mimeType = mime,
                             isBackedUp = backedUpPaths.contains(uri.toString()),
-                            hash = hash,
+                            hash = null,
                             folderName = folderName
-                        )
+                        ) to modified
                     }
                 }
-                _musicTracks.value = tracks
+
+                // List first…
+                _musicTracks.value = pending.map { it.first }
+                _isLoadingMusic.value = false
+
+                // …hashes behind it, in batches so checkmarks fill in live.
+                _musicHashesLoading.value = true
+                val working = pending.map { it.first }.toMutableList()
+                pending.indices.forEach { i ->
+                    currentCoroutineContext().ensureActive()
+                    val (track, modified) = pending[i]
+                    val hash = try {
+                        fileSyncEngine.getFileHash(track.uri, track.sizeBytes, modified)
+                    } catch (e: Exception) {
+                        null
+                    }
+                    if (hash != null) {
+                        working[i] = track.copy(
+                            hash = hash,
+                            isBackedUp = track.isBackedUp || hash in backedUpHashes
+                        )
+                    }
+                    if (i % 25 == 24 || i == pending.lastIndex) {
+                        _musicTracks.value = working.toList()
+                    }
+                }
             } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
                 Log.e("MainViewModel", "Failed to load music tracks", e)
             } finally {
                 _isLoadingMusic.value = false
+                _musicHashesLoading.value = false
+            }
+        }
+    }
+
+    /** Toggle a track's backup selection, hashing it on demand if needed. */
+    fun toggleMusicTrackSelected(track: MusicTrack) {
+        val known = track.hash
+        if (known != null) {
+            toggleMediaSelected(known)
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            // dateModified is not kept in the UI model; it is only part of the
+            // in-memory cache key, so 0 is safe: the content is hashed directly.
+            val hash = try {
+                fileSyncEngine.getFileHash(track.uri, track.sizeBytes, 0L)
+            } catch (e: Exception) { null }
+            if (hash.isNullOrEmpty()) {
+                withContext(Dispatchers.Main) {
+                    toast("Could not read that track to select it.", long = false)
+                }
+            } else {
+                _musicTracks.value = _musicTracks.value.map {
+                    if (it.mediaStoreId == track.mediaStoreId) it.copy(hash = hash) else it
+                }
+                toggleMediaSelected(hash)
             }
         }
     }
@@ -997,6 +2091,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         mediaPlayer?.release()
+        _nowPlayingId.value = track.mediaStoreId
+        _isMusicPlaying.value = false
+        // H18: prepareAsync instead of prepare() on the main thread.
         mediaPlayer = MediaPlayer().apply {
             try {
                 setDataSource(getApplication(), track.uri)
@@ -1010,15 +2107,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     _nowPlayingId.value = null
                     true
                 }
-                prepare()
-                start()
+                setOnPreparedListener { player ->
+                    // Only start if this track is still the selected one.
+                    if (_nowPlayingId.value == track.mediaStoreId) {
+                        player.start()
+                        _isMusicPlaying.value = true
+                    }
+                }
+                prepareAsync()
             } catch (e: Exception) {
                 Log.e("MainViewModel", "Playback failed for ${track.title}", e)
                 Toast.makeText(getApplication(), "Couldn't play ${track.title}", Toast.LENGTH_SHORT).show()
+                _nowPlayingId.value = null
+                _isMusicPlaying.value = false
             }
         }
-        _nowPlayingId.value = track.mediaStoreId
-        _isMusicPlaying.value = true
+    }
+
+    /** Current playback position in ms (0 when nothing is loaded). */
+    fun musicPositionMs(): Long =
+        try { mediaPlayer?.currentPosition?.toLong() ?: 0L } catch (_: Exception) { 0L }
+
+    /** Duration of the loaded track in ms (0 when nothing is loaded). */
+    fun musicDurationMs(): Long =
+        try { mediaPlayer?.duration?.toLong()?.coerceAtLeast(0L) ?: 0L } catch (_: Exception) { 0L }
+
+    /** Seek the loaded track; no-op when nothing is loaded. */
+    fun seekMusicTo(positionMs: Long) {
+        try { mediaPlayer?.seekTo(positionMs.coerceAtLeast(0L).toInt()) } catch (_: Exception) { }
     }
 
     fun stopMusicPlayback() {

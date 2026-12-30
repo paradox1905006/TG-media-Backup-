@@ -6,6 +6,7 @@ import com.dparadox.tgbackup.gallery.data.GalleryRepository
 import com.dparadox.tgbackup.gallery.model.MediaItem
 import dagger.hilt.android.lifecycle.HiltViewModel
 import android.content.IntentSender
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import javax.inject.Inject
@@ -26,8 +27,13 @@ class MediaViewerViewModel @Inject constructor(
 
     private var idsPendingDelete: List<Long> = emptyList()
 
+    private var contextJob: Job? = null
+    private var refreshJob: Job? = null
+
     fun loadContext(type: String, bucketId: String?) {
-        viewModelScope.launch {
+        // Rotation re-runs the caller's LaunchedEffect; never stack collectors.
+        contextJob?.cancel()
+        contextJob = viewModelScope.launch {
             val idsFlow = when (type) {
                 "album" -> repository.observeAlbumIds(bucketId ?: "")
                 "favorites" -> repository.observeFavoriteIds()
@@ -95,7 +101,8 @@ class MediaViewerViewModel @Inject constructor(
     }
 
     fun refreshMedia() {
-        viewModelScope.launch {
+        if (refreshJob?.isActive == true) return
+        refreshJob = viewModelScope.launch {
             repository.syncMediaStore()
             repository.purgeExpiredTrash()
         }

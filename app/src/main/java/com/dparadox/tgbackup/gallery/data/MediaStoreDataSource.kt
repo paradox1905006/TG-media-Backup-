@@ -1,7 +1,9 @@
 package com.dparadox.tgbackup.gallery.data
 
+import android.Manifest
 import android.content.ContentUris
 import android.content.Context
+import android.content.pm.PackageManager
 import android.content.IntentSender
 import android.net.Uri
 import android.os.Build
@@ -13,8 +15,11 @@ import com.dparadox.tgbackup.gallery.db.entity.MediaItemEntity
 import com.dparadox.tgbackup.gallery.model.Album
 import com.dparadox.tgbackup.gallery.model.MediaItem
 import dagger.hilt.android.qualifiers.ApplicationContext
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.withContext
@@ -63,39 +68,76 @@ class MediaStoreDataSource @Inject constructor(
         MediaStore.Video.Media.DATA
     )
 
-    suspend fun syncMediaStore() = withContext(Dispatchers.IO) {
-        val images = queryImages()
-        val videos = queryVideos()
-        val all = images + videos
-        val existing = mediaItemDao.getByMediaStoreIds(all.map { it.mediaStoreId })
+    // Serializes full rescans: concurrent refreshes (several gallery
+    // ViewModels init at once) queue instead of scanning in parallel.
+    private val syncMutex = Mutex()
 
-        // Preserve local gallery state (favorite/hidden/trash)
-        val existingState = existing.associateBy { it.mediaStoreId }
-        val merged = all.map { item ->
-            val prior = existingState[item.mediaStoreId]
-            if (prior != null) {
-                item.copy(
-                    id = prior.id,
-                    isFavorite = prior.isFavorite,
-                    isHidden = prior.isHidden,
-                    isTrashed = prior.isTrashed,
-                    trashedAt = prior.trashedAt
-                )
-            } else {
-                item
+    /**
+     * True only when the app can see the whole library. With partial or
+     * denied media access MediaStore returns a subset, and orphan cleanup
+     * against that subset would wipe favorite/trash state for items that
+     * still exist on the device — so cleanup is skipped in that case.
+     */
+    private fun hasFullMediaAccess(): Boolean {
+        fun granted(permission: String) =
+            ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            granted(Manifest.permission.READ_MEDIA_IMAGES) &&
+                granted(Manifest.permission.READ_MEDIA_VIDEO)
+        } else {
+            granted(Manifest.permission.READ_EXTERNAL_STORAGE)
+        }
+    }
+
+    suspend fun syncMediaStore() = syncMutex.withLock {
+        withContext(Dispatchers.IO) {
+            val all = queryImages() + queryVideos()
+            // Chunked: a single IN (...) with a whole library can exceed
+            // SQLite's bound-variable limit on large collections.
+            val existing = all.map { it.mediaStoreId }
+                .chunked(500)
+                .flatMap { mediaItemDao.getByMediaStoreIds(it) }
+
+            // Preserve local gallery state (favorite/hidden/trash)
+            val existingState = existing.associateBy { it.mediaStoreId }
+            val merged = all.map { item ->
+                val prior = existingState[item.mediaStoreId]
+                if (prior != null) {
+                    item.copy(
+                        id = prior.id,
+                        isFavorite = prior.isFavorite,
+                        isHidden = prior.isHidden,
+                        isTrashed = prior.isTrashed,
+                        trashedAt = prior.trashedAt,
+                        deletedAt = prior.deletedAt
+                    )
+                } else {
+                    item
+                }
             }
-        }
 
-        mediaItemDao.upsertAll(merged)
-        
-        // Remove orphaned records
-        val allIds = all.map { it.mediaStoreId }.toSet()
-        val toRemove = existing.filter { it.mediaStoreId !in allIds }.map { it.mediaStoreId }
-        if (toRemove.isNotEmpty()) {
-            mediaItemDao.deletePermanently(toRemove)
+            // Skip unchanged rows: re-upserting the whole library on every
+            // refresh invalidated every paging source for no reason.
+            val changed = merged.filter { it != existingState[it.mediaStoreId] }
+            if (changed.isNotEmpty()) {
+                changed.chunked(500).forEach { mediaItemDao.upsertAll(it) }
+            }
+
+            val fullAccess = hasFullMediaAccess()
+            if (fullAccess) {
+                // Remove records whose file no longer exists in MediaStore.
+                // Compare against every stored ID, not just the IDs that
+                // were just queried (that subset can never contain orphans).
+                val allIds = all.map { it.mediaStoreId }.toSet()
+                val toRemove = mediaItemDao.getAllMediaStoreIds()
+                    .filter { it !in allIds }
+                if (toRemove.isNotEmpty()) {
+                    toRemove.chunked(500).forEach { mediaItemDao.deletePermanently(it) }
+                }
+            }
+
+            syncAlbums(merged, deleteStale = fullAccess)
         }
-        
-        syncAlbums(merged)
     }
 
     private fun queryImages(): List<MediaItemEntity> {
@@ -202,8 +244,11 @@ class MediaStoreDataSource @Inject constructor(
         return items
     }
 
-    private suspend fun syncAlbums(mediaItems: List<MediaItemEntity>) {
-        val albums = mediaItems
+    private suspend fun syncAlbums(mediaItems: List<MediaItemEntity>, deleteStale: Boolean) {
+        // Trashed items are hidden from album grids, so they must not keep
+        // an album alive or inflate its count.
+        val visible = mediaItems.filter { !it.isTrashed && !it.isHidden }
+        val albums = visible
             .groupBy { it.bucketId }
             .map { (bucketId, items) ->
                 val newest = items.maxByOrNull { it.dateTaken } ?: items.first()
@@ -215,7 +260,23 @@ class MediaStoreDataSource @Inject constructor(
                     dateModified = newest.dateModified
                 )
             }
-        albumDao.upsertAll(albums)
+        val existingAlbums = albumDao.getAll().associateBy { it.bucketId }
+        val changed = albums.map { album ->
+            val prior = existingAlbums[album.bucketId]
+            if (prior != null) album.copy(id = prior.id) else album
+        }.filter { it != existingAlbums[it.bucketId] }
+        if (changed.isNotEmpty()) {
+            albumDao.upsertAll(changed)
+        }
+        if (deleteStale) {
+            // Albums whose folder was emptied/deleted outside the app must
+            // not linger as stale entries.
+            if (albums.isEmpty()) {
+                albumDao.clearAll()
+            } else {
+                albumDao.deleteNotIn(albums.map { it.bucketId })
+            }
+        }
     }
 
     fun observeAlbums(): Flow<List<Album>> = albumDao.observeAll().let { flow ->

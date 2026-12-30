@@ -5,8 +5,9 @@ import androidx.room.Entity
 /**
  * One row per uploaded chunk of a large (split) file.
  *
- * When a file is bigger than [FileSyncEngine.MAX_UPLOAD_BYTES] (the Bot API's
- * 50 MB hard limit), it is broken into sequential chunks of
+ * When a file is bigger than [FileSyncEngine.SPLIT_THRESHOLD_BYTES]
+ * (18 MiB, chosen so every chunk stays under the Bot API's ~20 MB
+ * getFile download ceiling), it is broken into sequential chunks of
  * [FileSyncEngine.SPLIT_CHUNK_BYTES] bytes each, and every chunk is uploaded
  * as its own Telegram document. The parent [UploadedFile] row (same [hash])
  * is marked `isSplit = true` and has no single [UploadedFile.telegramFileId] of

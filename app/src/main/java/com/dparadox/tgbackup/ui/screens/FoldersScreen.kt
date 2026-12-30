@@ -57,6 +57,15 @@ fun FoldersScreen(viewModel: MainViewModel, onFolderClick: (String) -> Unit) {
         if (hasFullAccess) viewModel.refreshFolders()
     }
 
+    // H10: SAF custom-folder picker (previously dead code + README claim).
+    // Picked folders are scanned by SyncWorker via scanSafFolder.
+    val customFolderLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri != null) viewModel.addCustomFolder(uri)
+    }
+    val customFolders = watchedFolders.filter { it.startsWith("content://") }
+
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
@@ -71,7 +80,7 @@ fun FoldersScreen(viewModel: MainViewModel, onFolderClick: (String) -> Unit) {
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                     Text(
                         "Media Folders",
                         style      = MaterialTheme.typography.headlineMedium,
@@ -102,7 +111,7 @@ fun FoldersScreen(viewModel: MainViewModel, onFolderClick: (String) -> Unit) {
             Box(
                 Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(24.dp))
+                    .clip(RoundedCornerShape(28.dp))
                     .background(if (fullDeviceSync) PrimaryDim else Surface)
             ) {
                 Row(
@@ -113,7 +122,7 @@ fun FoldersScreen(viewModel: MainViewModel, onFolderClick: (String) -> Unit) {
                     horizontalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
                     Box(
-                        Modifier.size(42.dp).clip(RoundedCornerShape(13.dp))
+                        Modifier.size(42.dp).clip(RoundedCornerShape(18.dp))
                             .background(if (fullDeviceSync) PrimaryDim else SurfaceAlt),
                         contentAlignment = Alignment.Center
                     ) {
@@ -144,6 +153,65 @@ fun FoldersScreen(viewModel: MainViewModel, onFolderClick: (String) -> Unit) {
             }
         }
 
+        // ── Custom (SAF) folders ───────────────────────────────────
+        item {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    onClick = { customFolderLauncher.launch(null) },
+                    shape = RoundedCornerShape(20.dp),
+                    border = androidx.compose.foundation.BorderStroke(1.dp, Border),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = TextSecondary),
+                    modifier = Modifier.fillMaxWidth().height(48.dp)
+                ) {
+                    Icon(Icons.Default.CreateNewFolder, null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        "Add Custom Folder",
+                        fontWeight = FontWeight.SemiBold, fontSize = 13.sp,
+                        maxLines = 1, softWrap = false,
+                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+                    )
+                }
+                Text(
+                    "For folders MediaStore does not list (for example some app or SD-card folders). " +
+                        "Custom folders are always included in backup.",
+                    color = TextMuted, fontSize = 12.sp, lineHeight = 17.sp
+                )
+                customFolders.forEach { uriStr ->
+                    val displayName = android.net.Uri.decode(uriStr)
+                        .substringAfterLast(':')
+                        .substringAfterLast('/')
+                        .ifBlank { "Custom folder" }
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(20.dp))
+                            .background(Surface)
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(Icons.Default.Folder, null, tint = Primary, modifier = Modifier.size(20.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                displayName, color = TextPrimary, fontWeight = FontWeight.SemiBold,
+                                fontSize = 13.sp, maxLines = 1,
+                                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+                            )
+                            Text("Custom folder", color = TextMuted, fontSize = 11.sp)
+                        }
+                        StatusBadge("Custom", Success)
+                        IconButton(
+                            onClick = { viewModel.removeCustomFolder(uriStr) },
+                            modifier = Modifier.size(40.dp)
+                        ) {
+                            Icon(Icons.Default.Close, "Remove custom folder", tint = TextMuted, modifier = Modifier.size(18.dp))
+                        }
+                    }
+                }
+            }
+        }
+
         // ── Permission required ────────────────────────────────────
         if (!hasFullAccess) {
             item { PermissionCard { storageLauncher.launch(mediaPermissions()) } }
@@ -158,7 +226,7 @@ fun FoldersScreen(viewModel: MainViewModel, onFolderClick: (String) -> Unit) {
             item {
                 Box(Modifier.fillMaxWidth().padding(top = 40.dp), contentAlignment = Alignment.Center) {
                     EmptyState(
-                        emoji    = "📁",
+                        icon = Icons.Default.FolderOpen,
                         title    = "No folders found",
                         subtitle = "Tap refresh to scan your device for media folders."
                     )
@@ -190,7 +258,7 @@ private fun DevicePhotosCard(totalPhotos: Int, onClick: () -> Unit) {
     Box(
         Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(24.dp))
+            .clip(RoundedCornerShape(28.dp))
             .background(MaterialTheme.colorScheme.primaryContainer)
             .clickable { onClick() }
     ) {
@@ -200,7 +268,7 @@ private fun DevicePhotosCard(totalPhotos: Int, onClick: () -> Unit) {
             horizontalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             Box(
-                Modifier.size(52.dp).clip(RoundedCornerShape(14.dp)).background(MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)),
+                Modifier.size(52.dp).clip(RoundedCornerShape(20.dp)).background(MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)),
                 contentAlignment = Alignment.Center
             ) {
                 Icon(Icons.Default.PhotoLibrary, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(28.dp))
@@ -229,11 +297,11 @@ private fun FolderCard(
     val cs = MaterialTheme.colorScheme
     Column(Modifier.fillMaxWidth()) {
         ListItem(
-            modifier = Modifier.clip(RoundedCornerShape(16.dp)).clickable { onClick() },
+            modifier = Modifier.clip(RoundedCornerShape(20.dp)).clickable { onClick() },
             colors = ListItemDefaults.colors(containerColor = Color.Transparent),
             leadingContent = {
                 Box(
-                    Modifier.size(52.dp).clip(RoundedCornerShape(12.dp)).background(cs.surfaceContainerHighest),
+                    Modifier.size(52.dp).clip(RoundedCornerShape(16.dp)).background(cs.surfaceContainerHighest),
                     contentAlignment = Alignment.Center
                 ) {
                     if (thumbnail != null) {
@@ -273,7 +341,7 @@ private fun PermissionCard(onGrant: () -> Unit) {
     Box(
         Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(24.dp))
+            .clip(RoundedCornerShape(28.dp))
             .background(DestructiveDim)
     ) {
         Column(
@@ -282,7 +350,7 @@ private fun PermissionCard(onGrant: () -> Unit) {
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             Box(
-                Modifier.size(56.dp).clip(RoundedCornerShape(24.dp)).background(Destructive.copy(alpha = 0.15f)),
+                Modifier.size(56.dp).clip(RoundedCornerShape(28.dp)).background(Destructive.copy(alpha = 0.15f)),
                 contentAlignment = Alignment.Center
             ) {
                 Icon(Icons.Default.FolderOff, null, tint = Destructive, modifier = Modifier.size(28.dp))
@@ -298,7 +366,7 @@ private fun PermissionCard(onGrant: () -> Unit) {
             )
             Button(
                 onClick = onGrant,
-                shape   = RoundedCornerShape(14.dp),
+                shape   = RoundedCornerShape(20.dp),
                 colors  = ButtonDefaults.buttonColors(containerColor = Destructive),
                 modifier = Modifier.fillMaxWidth().height(48.dp)
             ) {

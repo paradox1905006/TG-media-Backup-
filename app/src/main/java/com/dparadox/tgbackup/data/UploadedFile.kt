@@ -17,7 +17,7 @@ data class UploadedFile(
     val uploadDate: Long,               // Unix epoch ms
     val telegramMessageId: Long,        // Message ID in group
     val telegramFileId: String = "",    // File ID for downloading
-    val status: String,                 // "success" | "failed" | "too_large"
+    val status: String,                 // "success" | "failed" | "too_large" | "needs_reupload"
     val mimeType: String = "",          // "image/jpeg", "video/mp4", etc.
     val folderName: String = "",        // Name of the folder (for organized restore)
     val dateModified: Long = 0,         // Last modified time

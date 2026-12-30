@@ -16,20 +16,22 @@ import androidx.work.ForegroundInfo
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import com.dparadox.tgbackup.MainActivity
-import com.dparadox.tgbackup.R
 import com.dparadox.tgbackup.TgBackupApplication
 import com.dparadox.tgbackup.data.AppDatabase
 import com.dparadox.tgbackup.data.DbBackupManager
+import com.dparadox.tgbackup.data.EncryptionUtils
 import com.dparadox.tgbackup.data.FilePart
 import com.dparadox.tgbackup.data.FileSyncEngine
 import com.dparadox.tgbackup.data.SettingsManager
 import com.dparadox.tgbackup.data.UploadedFile
 import com.dparadox.tgbackup.network.RateLimitException
 import com.dparadox.tgbackup.network.TelegramApi
+import com.dparadox.tgbackup.network.TelegramException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import java.io.InputStream
+import java.security.MessageDigest
 
 class SyncWorker(
     private val appContext: Context,
@@ -49,12 +51,24 @@ class SyncWorker(
         const val KEY_PROGRESS_PHASE   = "progress_phase" // "scanning" | "uploading"
     }
 
+    /** Fatal run-level problem (bad token/chat, topic creation denied): abort, do not scatter files. */
+    private class SyncAbortException(message: String) : Exception(message)
+
+    /** The file changed between scanning and uploading; its record must not claim the scanned hash. */
+    private class FileChangedException(message: String) : Exception(message)
+
     private val settings = SettingsManager(appContext)
     private val db = AppDatabase.getInstance(appContext)
     private val dao = db.uploadedFileDao()
     private val filePartDao = db.filePartDao()
     private val telegramApi = TelegramApi(appContext.contentResolver)
     private val fileSyncEngine = FileSyncEngine(appContext)
+
+    // Per-run topic resolution cache. A folder whose topic creation failed
+    // is remembered for the whole run instead of retrying creation (API
+    // spam) for every file in it.
+    private val topicCache = mutableMapOf<String, Int?>()
+    private var topicsNotEnabledForRun = false
 
     override suspend fun doWork(): Result {
         if (!settings.isConfigured()) return Result.success()
@@ -67,10 +81,17 @@ class SyncWorker(
             return Result.success()
         }
 
+        // Serialize with download/migration/DB-backup workers (WorkerLocks):
+        // overlapping mutating runs duplicate uploads and race snapshots.
+        if (!WorkerLocks.mutex.tryLock()) {
+            Log.d(TAG, "Another backup worker is running; retrying sync later.")
+            return Result.retry()
+        }
+
         val powerManager = appContext.getSystemService(Context.POWER_SERVICE) as PowerManager
         val wakeLock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "TGxDParadox:SyncWakeLock")
 
-        return try {
+        try {
             wakeLock.acquire(6 * 60 * 60 * 1000L)
             try {
                 setForeground(createForegroundInfo("Initializing full sync...", 0, 0))
@@ -78,14 +99,34 @@ class SyncWorker(
                 Log.w(TAG, "Failed to set foreground at start: ${e.message}")
             }
             runSync()
-            backupDatabaseToCloud()
-            Result.success()
+            if (!isStopped) backupDatabaseToCloud()
+            return Result.success()
+        } catch (e: SyncAbortException) {
+            Log.e(TAG, "Sync aborted: ${e.message}")
+            return Result.failure()
+        } catch (e: TelegramException) {
+            Log.e(TAG, "Sync failed", e)
+            return if (e.isPermanent) Result.failure()
+            else if (runAttemptCount < 3) Result.retry() else Result.failure()
         } catch (e: Exception) {
             Log.e(TAG, "Sync error", e)
-            if (runAttemptCount < 3) Result.retry() else Result.failure()
+            return if (runAttemptCount < 3) Result.retry() else Result.failure()
         } finally {
             if (wakeLock.isHeld) wakeLock.release()
+            WorkerLocks.mutex.unlock()
         }
+    }
+
+    /** Identity-checked hash shortcut: reuse a stored hash only on a unique verified match. */
+    private suspend fun verifiedHash(
+        size: Long,
+        modified: Long,
+        name: String,
+        folder: String,
+        uriString: String
+    ): String? {
+        val hashes = dao.findVerifiedHashes(size, modified, name, folder, uriString)
+        return if (hashes.size == 1) hashes[0] else null
     }
 
     private suspend fun runSync() {
@@ -97,7 +138,7 @@ class SyncWorker(
         val watchedMusicFolders = settings.watchedMusicFolders.toSet()
         val encryptionEnabled = settings.encryptionEnabled
         val encryptionKey = settings.getEncryptionKey()
-        
+
         val selectedHashes = db.selectedMediaDao().getAllSelectedSync().map { it.hash }.toSet()
 
         val allFiles = mutableListOf<FileSyncEngine.MediaFile>()
@@ -115,14 +156,14 @@ class SyncWorker(
                     ))
                 } catch (ignored: Exception) {}
             },
-            dbLookup = { size, mod -> dao.findHashBySizeAndDate(size, mod) },
+            verifiedDbLookup = { size, mod, name, folder, uri -> verifiedHash(size, mod, name, folder, uri) },
             includeAudio = settings.includeMusicBackup
         )
         allFiles.addAll(mediaStoreFiles)
-        
+
         // Mark files from watched MediaStore folders
         val watchedSet = watched.toSet()
-        mediaStoreFiles.forEach { 
+        mediaStoreFiles.forEach {
             if (it.folderName in watchedSet) {
                 hashesFromWatchedFolders.add(it.hash)
             }
@@ -134,7 +175,7 @@ class SyncWorker(
             try {
                 val safFiles = fileSyncEngine.scanSafFolder(
                     android.net.Uri.parse(uriStr),
-                    dbLookup = { size, mod -> dao.findHashBySizeAndDate(size, mod) },
+                    verifiedDbLookup = { size, mod, name, folder, uri -> verifiedHash(size, mod, name, folder, uri) },
                     includeAudio = settings.includeMusicBackup
                 )
                 allFiles.addAll(safFiles)
@@ -161,24 +202,46 @@ class SyncWorker(
             }
         }
 
+        // Hashes are real content hashes now (size+mtime borrowing was
+        // removed), so distinctBy(hash) only merges truly identical files.
         val uniqueFiles = filteredFiles.distinctBy { it.hash }
             .sortedWith(compareBy({ it.folderName }, { it.dateModified }))
-        
-        // Include both new files and previously failed ones
-        val toUpload = uniqueFiles.filter { file ->
+
+        // Upload new files, previously failed ones, and records whose cloud
+        // copy is not actually restorable: legacy single-message uploads
+        // above the split threshold (20-50 MB files from older versions)
+        // and split records with an incomplete chunk map.
+        val toUpload = mutableListOf<Pair<FileSyncEngine.MediaFile, UploadedFile?>>()
+        for (file in uniqueFiles) {
             if (isStopped) return
-            val status = dao.isHashUploaded(file.hash)
-            status == 0 // We'll re-upload if not successfully uploaded. 
-            // Note: UploadedFileDao.isHashUploaded returns count of 'success' records.
+            val existing = dao.getByHash(file.hash)
+            if (existing == null || existing.status != "success") {
+                toUpload += file to existing
+                continue
+            }
+            val needsSplitReupload = !existing.isSplit &&
+                file.sizeBytes > FileSyncEngine.SPLIT_THRESHOLD_BYTES
+            val splitIncomplete = existing.isSplit && !isSplitComplete(file.hash)
+            if (needsSplitReupload || splitIncomplete) {
+                if (!settings.splitUploadEnabled) {
+                    // Never downgrade a successful record to too_large just
+                    // because split is currently off; keep the old copy.
+                    Log.w(TAG, "${file.displayName} needs a split re-upload but split upload is off; keeping existing record.")
+                    continue
+                }
+                Log.w(TAG, "${file.displayName} will be re-uploaded split so it is restorable through the app.")
+                toUpload += file to existing
+            }
         }
 
-        toUpload.forEachIndexed { index, file ->
+        toUpload.forEachIndexed { index, (file, existing) ->
             if (isStopped) return@runSync
-            
+
             // PAUSE LOGIC
             while (settings.syncPaused && !isStopped) {
                 delay(2000L)
             }
+            if (isStopped) return@runSync
 
             try {
                 setForeground(createForegroundInfo("Uploading ${index + 1} / ${toUpload.size}", index + 1, toUpload.size))
@@ -189,103 +252,164 @@ class SyncWorker(
                 ))
             } catch (ignored: Exception) {}
 
-            val threadId = getOrCreateTopic(botToken, chatId, file.folderName)
+            uploadOneFile(botToken, chatId, file, existing, asDoc, encryptionEnabled, encryptionKey)
+            delay(UPLOAD_DELAY_MS)
+        }
+    }
 
-            // Large files can be automatically broken into <=18MB chunks and
-            // uploaded as a sequence of documents (restore reassembles them
-            // transparently — see DownloadWorker) — but only when the user has
-            // split-upload turned on in Settings. If it's off, big files are
-            // parked as "too_large" and skipped entirely, same as before
-            // split-upload existed.
-            if (file.sizeBytes > FileSyncEngine.MAX_UPLOAD_BYTES) {
-                if (!settings.splitUploadEnabled) {
-                    dao.insert(UploadedFile(
-                        hash = file.hash,
-                        filePath = file.uri.toString(),
-                        fileName = file.displayName,
-                        fileSize = file.sizeBytes,
-                        uploadDate = System.currentTimeMillis(),
-                        telegramMessageId = 0,
-                        status = "too_large",
-                        mimeType = file.mimeType,
-                        folderName = file.folderName,
-                        dateModified = file.dateModified
-                    ))
-                    delay(UPLOAD_DELAY_MS)
-                    return@forEachIndexed
+    private suspend fun isSplitComplete(hash: String): Boolean {
+        val parts = filePartDao.getPartsForHash(hash)
+        if (parts.isEmpty()) return false
+        val total = parts.first().totalParts
+        if (total <= 0 || parts.size != total) return false
+        if (parts.any { it.totalParts != total || it.telegramFileId.isBlank() }) return false
+        return parts.map { it.partIndex }.toSet() == (0 until total).toSet()
+    }
+
+    /**
+     * Uploads one file (split above the 18 MiB threshold on every path,
+     * encrypted included) and records the result. A stale cached topic ID
+     * (deleted/closed topic) is invalidated and the file retried once into
+     * a freshly created topic. Auth/chat permanent errors abort the run;
+     * per-file permanent errors mark just this file failed. An existing
+     * successful record is never overwritten by a failed re-upload.
+     */
+    private suspend fun uploadOneFile(
+        botToken: String,
+        chatId: String,
+        file: FileSyncEngine.MediaFile,
+        existing: UploadedFile?,
+        asDoc: Boolean,
+        encryptionEnabled: Boolean,
+        encryptionKey: String
+    ) {
+        val existingSuccess = existing?.status == "success"
+        var threadId = resolveTopic(botToken, chatId, file.folderName)
+        var retriedAfterTopicInvalidation = false
+
+        while (true) {
+            try {
+                uploadOneFileAttempt(botToken, chatId, file, existingSuccess, asDoc, encryptionEnabled, encryptionKey, threadId)
+                return
+            } catch (e: TelegramException) {
+                when {
+                    e.isThreadNotFound && threadId != null && !retriedAfterTopicInvalidation -> {
+                        retriedAfterTopicInvalidation = true
+                        val topicName = topicNameForFolder(file.folderName)
+                        Log.w(TAG, "Cached topic for '$topicName' is gone; recreating it and retrying ${file.displayName}.")
+                        settings.removeTopicId(topicName, chatId)
+                        topicCache.remove(file.folderName)
+                        threadId = createTopicOrAbort(botToken, chatId, file.folderName)
+                    }
+                    e.isAuthOrChatPermanent -> throw SyncAbortException(
+                        "Telegram rejected the bot token or chat (${e.message}). " +
+                            "Check the bot token, chat ID, and that the bot is an admin in the group."
+                    )
+                    e.isPermanent -> {
+                        Log.e(TAG, "Permanent upload failure for ${file.displayName}: ${e.message}")
+                        if (!existingSuccess) insertRecord(file, status = "failed")
+                        return
+                    }
+                    else -> {
+                        Log.e(TAG, "Upload failure for ${file.displayName}: ${e.message}")
+                        if (!existingSuccess) insertRecord(file, status = "failed")
+                        return
+                    }
                 }
-                val parts = uploadSplitWithRetry(botToken, chatId, file, encryptionEnabled, encryptionKey, threadId)
-                if (parts != null && parts.isNotEmpty()) {
-                    filePartDao.deletePartsForHash(file.hash) // clear any stale partial attempt from a previous failed run
-                    filePartDao.insertAll(parts)
-                    dao.insert(UploadedFile(
-                        hash = file.hash,
-                        filePath = file.uri.toString(),
-                        fileName = if (encryptionEnabled) file.displayName + ".enc" else file.displayName,
-                        fileSize = file.sizeBytes,
-                        uploadDate = System.currentTimeMillis(),
-                        telegramMessageId = parts.first().telegramMessageId,
-                        telegramFileId = "", // bytes live across file_parts, not a single file_id
-                        status = "success",
-                        mimeType = file.mimeType,
-                        folderName = file.folderName,
-                        dateModified = file.dateModified,
-                        isSplit = true
-                    ))
-                } else {
-                    dao.insert(UploadedFile(
-                        hash = file.hash,
-                        filePath = file.uri.toString(),
-                        fileName = file.displayName,
-                        fileSize = file.sizeBytes,
-                        uploadDate = System.currentTimeMillis(),
-                        telegramMessageId = 0,
-                        status = "failed",
-                        mimeType = file.mimeType,
-                        folderName = file.folderName,
-                        dateModified = file.dateModified
-                    ))
+            } catch (e: FileChangedException) {
+                Log.w(TAG, "${file.displayName} changed during sync (${e.message}); it will be rescanned next sync.")
+                if (!existingSuccess) insertRecord(file, status = "failed")
+                return
+            }
+        }
+    }
+
+    private suspend fun uploadOneFileAttempt(
+        botToken: String,
+        chatId: String,
+        file: FileSyncEngine.MediaFile,
+        existingSuccess: Boolean,
+        asDoc: Boolean,
+        encryptionEnabled: Boolean,
+        encryptionKey: String,
+        threadId: Int?
+    ) {
+        // Everything above 18 MiB is split, encrypted or not: a larger
+        // single message could never be downloaded back through getFile.
+        if (file.sizeBytes > FileSyncEngine.SPLIT_THRESHOLD_BYTES) {
+            if (!settings.splitUploadEnabled) {
+                if (!existingSuccess) insertRecord(file, status = "too_large")
+                return
+            }
+            val parts = uploadSplitWithRetry(botToken, chatId, file, encryptionEnabled, encryptionKey, threadId)
+            if (parts != null && parts.isNotEmpty()) {
+                val total = parts.first().totalParts
+                check(parts.size == total && parts.map { it.partIndex }.toSet() == (0 until total).toSet()) {
+                    "Split upload produced an incomplete part set for ${file.displayName}"
                 }
-                delay(UPLOAD_DELAY_MS)
-                return@forEachIndexed
-            }
-
-            val result = if (encryptionEnabled) {
-                uploadEncryptedWithRetry(botToken, chatId, file, encryptionKey, threadId)
-            } else {
-                uploadWithRetry(botToken, chatId, file, asDoc, threadId)
-            }
-
-            if (result != null) {
+                filePartDao.deletePartsForHash(file.hash)
+                filePartDao.insertAll(parts)
                 dao.insert(UploadedFile(
                     hash = file.hash,
                     filePath = file.uri.toString(),
                     fileName = if (encryptionEnabled) file.displayName + ".enc" else file.displayName,
                     fileSize = file.sizeBytes,
                     uploadDate = System.currentTimeMillis(),
-                    telegramMessageId = result.first,
-                    telegramFileId = result.second,
+                    telegramMessageId = parts.first().telegramMessageId,
+                    telegramFileId = "",
                     status = "success",
                     mimeType = file.mimeType,
                     folderName = file.folderName,
-                    dateModified = file.dateModified
+                    dateModified = file.dateModified,
+                    isSplit = true
                 ))
-            } else {
-                dao.insert(UploadedFile(
-                    hash = file.hash,
-                    filePath = file.uri.toString(),
-                    fileName = file.displayName,
-                    fileSize = file.sizeBytes,
-                    uploadDate = System.currentTimeMillis(),
-                    telegramMessageId = 0,
-                    status = "failed",
-                    mimeType = file.mimeType,
-                    folderName = file.folderName,
-                    dateModified = file.dateModified
-                ))
+            } else if (!existingSuccess) {
+                insertRecord(file, status = "failed")
             }
-            delay(UPLOAD_DELAY_MS)
+            return
         }
+
+        val result = if (encryptionEnabled) {
+            uploadEncryptedWithRetry(botToken, chatId, file, encryptionKey, threadId)
+        } else {
+            uploadWithRetry(botToken, chatId, file, asDoc, threadId)
+        }
+
+        if (result != null) {
+            // A previously split record re-uploaded as one message must not
+            // keep stale chunk rows.
+            filePartDao.deletePartsForHash(file.hash)
+            dao.insert(UploadedFile(
+                hash = file.hash,
+                filePath = file.uri.toString(),
+                fileName = if (encryptionEnabled) file.displayName + ".enc" else file.displayName,
+                fileSize = file.sizeBytes,
+                uploadDate = System.currentTimeMillis(),
+                telegramMessageId = result.first,
+                telegramFileId = result.second,
+                status = "success",
+                mimeType = file.mimeType,
+                folderName = file.folderName,
+                dateModified = file.dateModified
+            ))
+        } else if (!existingSuccess) {
+            insertRecord(file, status = "failed")
+        }
+    }
+
+    private suspend fun insertRecord(file: FileSyncEngine.MediaFile, status: String) {
+        dao.insert(UploadedFile(
+            hash = file.hash,
+            filePath = file.uri.toString(),
+            fileName = file.displayName,
+            fileSize = file.sizeBytes,
+            uploadDate = System.currentTimeMillis(),
+            telegramMessageId = 0,
+            status = status,
+            mimeType = file.mimeType,
+            folderName = file.folderName,
+            dateModified = file.dateModified
+        ))
     }
 
     private suspend fun uploadEncryptedWithRetry(
@@ -295,48 +419,96 @@ class SyncWorker(
         key: String,
         threadId: Int?
     ): Pair<Long, String>? = withContext(Dispatchers.IO) {
-        try {
-            val inputStream = appContext.contentResolver.openInputStream(file.uri) ?: return@withContext null
-            val bytes = inputStream.readBytes()
-            val encryptedBytes = com.dparadox.tgbackup.data.EncryptionUtils.encrypt(bytes, key)
-            
-            for (attempt in 0 until MAX_RETRIES) {
-                if (isStopped) return@withContext null
-                try {
-                    return@withContext telegramApi.uploadByteArray(
-                        botToken, 
-                        chatId, 
-                        encryptedBytes, 
-                        file.displayName + ".enc", 
-                        "🔒 Encrypted Media: ${file.displayName}",
-                        threadId
-                    )
-                } catch (e: RateLimitException) {
-                    delay(e.retryAfterSeconds * 1000L + 500L)
-                } catch (e: Exception) {
-                    val waitMs = (Math.pow(2.0, attempt.toDouble()) * 2000L).toLong()
-                    delay(waitMs)
-                }
+        // Single-message encrypted path is capped at the split threshold,
+        // so holding it in memory is bounded (~18 MiB).
+        val bytes = appContext.contentResolver.openInputStream(file.uri)?.use { it.readBytes() }
+            ?: return@withContext null
+        verifyUnchanged(file, bytes.size.toLong(), EncryptionUtils.sha256(bytes))
+        val encryptedBytes = EncryptionUtils.encrypt(bytes, key)
+
+        for (attempt in 0 until MAX_RETRIES) {
+            if (isStopped) return@withContext null
+            try {
+                return@withContext telegramApi.uploadByteArray(
+                    botToken,
+                    chatId,
+                    encryptedBytes,
+                    file.displayName + ".enc",
+                    "Encrypted Media: ${file.displayName}",
+                    threadId
+                )
+            } catch (e: RateLimitException) {
+                delay(e.retryAfterSeconds * 1000L + 500L)
+            } catch (e: TelegramException) {
+                if (e.isPermanent || e.isThreadNotFound) throw e
+                delay(backoffMs(attempt))
+            } catch (e: Exception) {
+                delay(backoffMs(attempt))
             }
-        } catch (e: Exception) {
-            Log.e(TAG, "Encryption upload failed", e)
         }
         null
     }
 
-    // ── Split-upload (files larger than the 50MB Bot API limit) ──────────
+    private suspend fun uploadWithRetry(
+        botToken: String,
+        chatId: String,
+        file: FileSyncEngine.MediaFile,
+        asDoc: Boolean,
+        threadId: Int?
+    ): Pair<Long, String>? = withContext(Dispatchers.IO) {
+        for (attempt in 0 until MAX_RETRIES) {
+            if (isStopped) return@withContext null
+            try {
+                val result = telegramApi.uploadMediaVerified(
+                    botToken, chatId, file.uri, file.displayName, file.mimeType,
+                    asDoc, threadId, file.sizeBytes
+                )
+                // The bytes actually streamed must be the scanned file;
+                // otherwise the record would claim a hash the cloud copy
+                // does not have.
+                val streamed = result.sha256
+                if (streamed != null && streamed != file.hash) {
+                    throw FileChangedException("content hash changed while uploading")
+                }
+                return@withContext result.messageId to result.fileId
+            } catch (e: RateLimitException) {
+                delay(e.retryAfterSeconds * 1000L + 500L)
+            } catch (e: TelegramException) {
+                if (e.isPermanent || e.isThreadNotFound) throw e
+                delay(backoffMs(attempt))
+            } catch (e: FileChangedException) {
+                throw e
+            } catch (e: Exception) {
+                delay(backoffMs(attempt))
+            }
+        }
+        null
+    }
+
+    private fun backoffMs(attempt: Int): Long =
+        (Math.pow(2.0, attempt.toDouble()) * 2000L).toLong().coerceAtMost(30_000L)
+
+    private fun verifyUnchanged(file: FileSyncEngine.MediaFile, actualSize: Long, actualHash: String) {
+        if (actualSize != file.sizeBytes) {
+            throw FileChangedException("size changed from ${file.sizeBytes} to $actualSize")
+        }
+        if (actualHash != file.hash) {
+            throw FileChangedException("content hash changed since scanning")
+        }
+    }
+
+    // ── Split upload (files above the 18 MiB single-message threshold) ──
 
     /**
-     * Uploads [file] as a sequence of <=SPLIT_CHUNK_BYTES chunks and returns
-     * the ordered list of [FilePart] rows to persist, or null if the upload
-     * could not complete (caller marks the whole file "failed" and it will
-     * be retried on the next sync — no partial state is left behind since
-     * failure here means no FilePart rows get written for this attempt).
+     * Uploads [file] as a sequence of chunks and returns the ordered
+     * [FilePart] rows to persist, or null if the upload could not complete
+     * (no partial part rows are written by the caller in that case).
      *
-     * Encrypted files are encrypted once as a whole (same as the existing
-     * single-file encrypted path), then the resulting ciphertext is split.
-     * Unencrypted files are streamed directly from disk in chunks, so a
-     * multi-GB video is never fully loaded into memory.
+     * Plain files stream from disk chunk by chunk. Encrypted files are
+     * encrypted chunk by chunk too (each part is an independently
+     * decryptable AES-GCM blob), so a multi-GB encrypted video is never
+     * loaded into RAM. The plaintext SHA-256 and total size are verified
+     * against the scanned file before the parts are returned.
      */
     private suspend fun uploadSplitWithRetry(
         botToken: String,
@@ -346,44 +518,11 @@ class SyncWorker(
         encryptionKey: String,
         threadId: Int?
     ): List<FilePart>? = withContext(Dispatchers.IO) {
-        try {
-            if (encryptionEnabled) {
-                val raw = appContext.contentResolver.openInputStream(file.uri)?.use { it.readBytes() }
-                    ?: return@withContext null
-                val encrypted = com.dparadox.tgbackup.data.EncryptionUtils.encrypt(raw, encryptionKey)
-                uploadChunksFromByteArray(botToken, chatId, encrypted, file, threadId, nameSuffix = ".enc")
-            } else {
-                val stream = appContext.contentResolver.openInputStream(file.uri) ?: return@withContext null
-                stream.use { uploadChunksFromStream(botToken, chatId, it, file, threadId) }
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "Split upload failed for ${file.displayName}", e)
-            null
+        val stream = appContext.contentResolver.openInputStream(file.uri)
+            ?: return@withContext null
+        stream.use {
+            uploadChunksFromStream(botToken, chatId, it, file, threadId, encryptionEnabled, encryptionKey)
         }
-    }
-
-    private suspend fun uploadChunksFromByteArray(
-        botToken: String,
-        chatId: String,
-        bytes: ByteArray,
-        file: FileSyncEngine.MediaFile,
-        threadId: Int?,
-        nameSuffix: String
-    ): List<FilePart>? {
-        val chunkSize = FileSyncEngine.SPLIT_CHUNK_BYTES.toInt()
-        val totalParts = ((bytes.size + chunkSize - 1) / chunkSize).coerceAtLeast(1)
-        val parts = mutableListOf<FilePart>()
-        for (partIndex in 0 until totalParts) {
-            if (isStopped) return null
-            val start = partIndex * chunkSize
-            val end = minOf(start + chunkSize, bytes.size)
-            val chunk = bytes.copyOfRange(start, end)
-            val uploaded = uploadOneChunkWithRetry(botToken, chatId, chunk, file, partIndex, totalParts, threadId, nameSuffix)
-                ?: return null
-            parts += FilePart(file.hash, partIndex, totalParts, uploaded.first, uploaded.second, chunk.size.toLong())
-            delay(UPLOAD_DELAY_MS)
-        }
-        return parts
     }
 
     private suspend fun uploadChunksFromStream(
@@ -391,29 +530,63 @@ class SyncWorker(
         chatId: String,
         stream: InputStream,
         file: FileSyncEngine.MediaFile,
-        threadId: Int?
+        threadId: Int?,
+        encryptionEnabled: Boolean,
+        encryptionKey: String
     ): List<FilePart>? {
-        val chunkSize = FileSyncEngine.SPLIT_CHUNK_BYTES.toInt()
-        val totalParts = ((file.sizeBytes + chunkSize - 1) / chunkSize).toInt().coerceAtLeast(1)
+        // Encrypted parts carry IV+tag overhead; shrink the plaintext chunk
+        // so the uploaded part itself stays within the chunk budget.
+        val plainChunkSize = if (encryptionEnabled) {
+            (FileSyncEngine.SPLIT_CHUNK_BYTES - EncryptionUtils.ENCRYPTION_OVERHEAD_BYTES).toInt()
+        } else {
+            FileSyncEngine.SPLIT_CHUNK_BYTES.toInt()
+        }
+        val totalParts = ((file.sizeBytes + plainChunkSize - 1) / plainChunkSize)
+            .toInt().coerceAtLeast(1)
+        val nameSuffix = if (encryptionEnabled) ".enc" else ""
+        val digest = MessageDigest.getInstance("SHA-256")
         val parts = mutableListOf<FilePart>()
+        var totalRead = 0L
         var partIndex = 0
+
         while (true) {
             if (isStopped) return null
-            val buffer = ByteArray(chunkSize)
+            val buffer = ByteArray(plainChunkSize)
             var offset = 0
             while (offset < buffer.size) {
                 val read = stream.read(buffer, offset, buffer.size - offset)
                 if (read == -1) break
-                offset += read
+                if (read > 0) offset += read
             }
             if (offset == 0) break
-            val chunk = if (offset == buffer.size) buffer else buffer.copyOf(offset)
-            val uploaded = uploadOneChunkWithRetry(botToken, chatId, chunk, file, partIndex, totalParts, threadId, "")
-                ?: return null
-            parts += FilePart(file.hash, partIndex, totalParts, uploaded.first, uploaded.second, chunk.size.toLong())
+            if (partIndex >= totalParts) {
+                throw FileChangedException("file grew beyond its scanned size while uploading")
+            }
+            val plainChunk = if (offset == buffer.size) buffer else buffer.copyOf(offset)
+            digest.update(plainChunk)
+            totalRead += offset
+            val uploadChunk = if (encryptionEnabled) {
+                EncryptionUtils.encrypt(plainChunk, encryptionKey)
+            } else plainChunk
+
+            val uploaded = uploadOneChunkWithRetry(
+                botToken, chatId, uploadChunk, file, partIndex, totalParts, threadId, nameSuffix
+            ) ?: return null
+            parts += FilePart(
+                file.hash, partIndex, totalParts,
+                uploaded.first, uploaded.second, uploadChunk.size.toLong()
+            )
             partIndex++
             delay(UPLOAD_DELAY_MS)
         }
+
+        if (parts.size != totalParts) {
+            throw FileChangedException(
+                "file shrank while uploading (${parts.size} of $totalParts parts read)"
+            )
+        }
+        val actualHash = digest.digest().joinToString("") { "%02x".format(it) }
+        verifyUnchanged(file, totalRead, actualHash)
         return parts
     }
 
@@ -429,7 +602,7 @@ class SyncWorker(
     ): Pair<Long, String>? {
         try {
             setForeground(createForegroundInfo(
-                "Uploading ${file.displayName} — part ${partIndex + 1}/$totalParts",
+                "Uploading ${file.displayName} - part ${partIndex + 1}/$totalParts",
                 partIndex + 1, totalParts
             ))
             setProgress(workDataOf(
@@ -445,56 +618,82 @@ class SyncWorker(
                 return telegramApi.uploadByteArray(
                     botToken, chatId, chunk,
                     "${file.displayName}$nameSuffix.part${partIndex + 1}of$totalParts",
-                    "📦 ${file.displayName} — part ${partIndex + 1}/$totalParts",
+                    "${file.displayName} - part ${partIndex + 1}/$totalParts",
                     threadId
                 )
             } catch (e: RateLimitException) {
                 delay(e.retryAfterSeconds * 1000L + 500L)
+            } catch (e: TelegramException) {
+                if (e.isPermanent || e.isThreadNotFound) throw e
+                delay(backoffMs(attempt))
             } catch (e: Exception) {
-                delay((Math.pow(2.0, attempt.toDouble()) * 2000L).toLong())
+                delay(backoffMs(attempt))
             }
         }
         return null
     }
 
-    private fun getOrCreateTopic(botToken: String, chatId: String, folderName: String): Int? {
-        // Use a default name for files in the root directory to keep them organized too
-        val safeFolderName = if (folderName.isBlank() || folderName == "Root") "General Media" else folderName
-        
-        settings.getTopicId(safeFolderName)?.let { return it }
-        
-        return try {
-            Log.d(TAG, "Attempting to create/find topic for: $safeFolderName")
-            val id = telegramApi.createForumTopic(botToken, chatId, safeFolderName)
-            settings.saveTopicId(safeFolderName, id)
-            id
-        } catch (e: Exception) {
-            Log.e(TAG, "Topic creation failed for '$safeFolderName': ${e.message}")
-            // If it failed because it's not a forum, we'll get an error in validation or here.
-            // We return null to upload to the General/Main chat as a fallback.
-            null
-        }
+    // ── Topics ────────────────────────────────────────────────────────────
+
+    private fun topicNameForFolder(folderName: String): String {
+        val baseFolderName =
+            if (folderName.isBlank() || folderName == "Root") "General Media" else folderName
+        // Multi-device: prefix the topic with this phone's device name
+        // (no-op when unset). The cache key is chat ID + full effective
+        // name, so neither a group change nor a device rename reuses a
+        // wrong topic.
+        return SettingsManager.topicNameFor(settings.deviceName, baseFolderName)
     }
 
-    private suspend fun uploadWithRetry(
-        botToken: String,
-        chatId: String,
-        file: FileSyncEngine.MediaFile,
-        asDoc: Boolean,
-        threadId: Int?
-    ): Pair<Long, String>? = withContext(Dispatchers.IO) {
-        for (attempt in 0 until MAX_RETRIES) {
-            if (isStopped) return@withContext null
-            try {
-                return@withContext telegramApi.uploadMedia(botToken, chatId, file.uri, file.displayName, file.mimeType, asDoc, threadId)
-            } catch (e: RateLimitException) {
-                delay(e.retryAfterSeconds * 1000L + 500L)
-            } catch (e: Exception) {
-                val waitMs = (Math.pow(2.0, attempt.toDouble()) * 2000L).toLong()
-                delay(waitMs)
-            }
+    /**
+     * Resolves the forum topic for a folder, creating it if needed.
+     *
+     * If the group has Topics/forum mode off, uploads legitimately go to
+     * the General chat (the user was warned at setup) and creation is not
+     * retried for every file. Any other creation failure aborts the sync
+     * with a clear error instead of silently scattering every file into
+     * General and recording it as organized success.
+     */
+    private fun resolveTopic(botToken: String, chatId: String, folderName: String): Int? {
+        if (topicsNotEnabledForRun) return null
+        if (topicCache.containsKey(folderName)) return topicCache[folderName]
+
+        val topicName = topicNameForFolder(folderName)
+        settings.getTopicId(topicName, chatId)?.let {
+            topicCache[folderName] = it
+            return it
         }
-        null
+        return createTopicOrAbort(botToken, chatId, folderName)
+    }
+
+    private fun createTopicOrAbort(botToken: String, chatId: String, folderName: String): Int? {
+        val topicName = topicNameForFolder(folderName)
+        return try {
+            Log.d(TAG, "Creating topic for: $topicName")
+            val id = telegramApi.createForumTopic(botToken, chatId, topicName)
+            settings.saveTopicId(topicName, chatId, id)
+            topicCache[folderName] = id
+            id
+        } catch (e: TelegramException) {
+            if (e.isTopicsNotEnabled) {
+                Log.w(TAG, "Topics are not enabled in this group; uploading to the General chat.")
+                topicsNotEnabledForRun = true
+                topicCache[folderName] = null
+                null
+            } else {
+                throw SyncAbortException(
+                    "Could not create the Telegram topic \"$topicName\" (${e.message}). " +
+                        "Make sure Topics are enabled in the group and the bot has the " +
+                        "'Manage Topics' permission, then sync again. No files were " +
+                        "uploaded to the wrong place."
+                )
+            }
+        } catch (e: RateLimitException) {
+            throw SyncAbortException(
+                "Telegram rate-limited topic creation for \"$topicName\". " +
+                    "Wait a minute and sync again."
+            )
+        }
     }
 
     private suspend fun backupDatabaseToCloud() = withContext(Dispatchers.IO) {
@@ -502,7 +701,7 @@ class SyncWorker(
         try {
             DbBackupManager.pushBackup(
                 telegramApi, settings, dao, filePartDao,
-                captionPrefix = "🔄 Automatic Database Backup"
+                captionPrefix = "Automatic Database Backup"
             )
         } catch (e: Exception) {
             Log.e(TAG, "Auto backup failed", e)

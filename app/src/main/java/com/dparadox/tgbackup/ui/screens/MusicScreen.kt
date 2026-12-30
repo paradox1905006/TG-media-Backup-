@@ -31,6 +31,7 @@ import com.dparadox.tgbackup.ui.theme.*
 fun MusicScreen(viewModel: MainViewModel) {
     val tracks       by viewModel.musicTracks.collectAsStateWithLifecycle()
     val isLoading    by viewModel.isLoadingMusic.collectAsStateWithLifecycle()
+    val hashesLoading by viewModel.musicHashesLoading.collectAsStateWithLifecycle()
     val nowPlayingId by viewModel.nowPlayingId.collectAsStateWithLifecycle()
     val isPlaying    by viewModel.isMusicPlaying.collectAsStateWithLifecycle()
     val includeMusicBackup by viewModel.includeMusicBackup.collectAsStateWithLifecycle()
@@ -61,9 +62,14 @@ fun MusicScreen(viewModel: MainViewModel) {
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                        Text("Music", style = MaterialTheme.typography.headlineMedium, color = TextPrimary)
-                        Text("Your device's audio library", style = MaterialTheme.typography.bodySmall, color = TextMuted)
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Text("Music", style = MaterialTheme.typography.headlineMedium, color = TextPrimary, maxLines = 1)
+                        Text(
+                            if (hashesLoading) "Checking backup status…"
+                            else "Your device's audio library",
+                            style = MaterialTheme.typography.bodySmall, color = TextMuted,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis
+                        )
                     }
                     IconButton(onClick = { viewModel.loadMusicTracks() }) {
                         Icon(Icons.Default.Refresh, "Refresh", tint = TextSecondary)
@@ -74,14 +80,29 @@ fun MusicScreen(viewModel: MainViewModel) {
                 Box(
                     Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(24.dp))
-                        .background(SurfaceAlt)
-                        .padding(16.dp)
+                        .clip(RoundedCornerShape(32.dp))
+                        .background(HeroContainer)
+                        .padding(20.dp)
                 ) {
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        MusicStat(tracks.size.toString(), "Tracks", Primary)
-                        MusicStat(backedUpCount.toString(), "Backed Up", Success)
-                        MusicStat(formatBytesM(totalSize), "Total Size", TextSecondary)
+                    Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(Icons.Default.LibraryMusic, null, tint = OnHeroMuted, modifier = Modifier.size(18.dp))
+                            Text(
+                                "MUSIC BACKUP",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                letterSpacing = 1.6.sp,
+                                color = OnHeroMuted
+                            )
+                        }
+                        Row(Modifier.fillMaxWidth()) {
+                            MusicStat(tracks.size.toString(), "Tracks", OnHeroContainer, Modifier.weight(1f))
+                            MusicStat(backedUpCount.toString(), "Backed Up", OnHeroContainer, Modifier.weight(1f))
+                            MusicStat(formatBytesM(totalSize), "Total Size", OnHeroContainer, Modifier.weight(1f))
+                        }
                     }
                 }
 
@@ -89,7 +110,7 @@ fun MusicScreen(viewModel: MainViewModel) {
                 Box(
                     Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(24.dp))
+                        .clip(RoundedCornerShape(28.dp))
                         .background(Surface)
                         .padding(horizontal = 16.dp, vertical = 4.dp)
                 ) {
@@ -115,7 +136,7 @@ fun MusicScreen(viewModel: MainViewModel) {
                     Box(
                         Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(24.dp))
+                            .clip(RoundedCornerShape(28.dp))
                             .background(if (autoBackupMusic) PrimaryDim else Surface)
                     ) {
                         Row(
@@ -126,7 +147,7 @@ fun MusicScreen(viewModel: MainViewModel) {
                             horizontalArrangement = Arrangement.spacedBy(14.dp)
                         ) {
                             Box(
-                                Modifier.size(42.dp).clip(RoundedCornerShape(13.dp))
+                                Modifier.size(42.dp).clip(RoundedCornerShape(18.dp))
                                     .background(if (autoBackupMusic) PrimaryDim else SurfaceAlt),
                                 contentAlignment = Alignment.Center
                             ) {
@@ -160,7 +181,7 @@ fun MusicScreen(viewModel: MainViewModel) {
                     Box(
                         Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(24.dp))
+                            .clip(RoundedCornerShape(28.dp))
                             .background(Surface)
                     ) {
                         Column {
@@ -172,9 +193,13 @@ fun MusicScreen(viewModel: MainViewModel) {
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Row(
+                                    Modifier.weight(1f),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
                                     Icon(Icons.Default.Folder, null, tint = TextSecondary, modifier = Modifier.size(18.dp))
-                                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                         Text("Backup by Folder", color = TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
                                         Text(
                                             if (watchedMusicFolders.isEmpty()) "Or check a whole folder instead of single tracks"
@@ -254,9 +279,12 @@ fun MusicScreen(viewModel: MainViewModel) {
                     isPlaying = nowPlayingId == track.mediaStoreId && isPlaying,
                     isCurrent = nowPlayingId == track.mediaStoreId,
                     onTap = { viewModel.toggleMusicPlayback(track) },
+                    positionMs = { viewModel.musicPositionMs() },
+                    durationMs = { viewModel.musicDurationMs() },
+                    onSeek = { viewModel.seekMusicTo(it) },
                     selectionMode = includeMusicBackup && !autoBackupMusic,
                     isSelected = watchedMusicFolders.contains(track.folderName) || (track.hash != null && selectedHashes.contains(track.hash)),
-                    onToggleSelected = { track.hash?.let { viewModel.toggleMediaSelected(it) } }
+                    onToggleSelected = { viewModel.toggleMusicTrackSelected(track) }
                 )
             }
         }
@@ -264,10 +292,20 @@ fun MusicScreen(viewModel: MainViewModel) {
 }
 
 @Composable
-private fun MusicStat(value: String, label: String, color: Color) {
-    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        Text(value, color = color, fontWeight = FontWeight.SemiBold, fontSize = 20.sp)
-        Text(label, color = TextMuted, fontSize = 11.sp)
+private fun MusicStat(value: String, label: String, color: Color, modifier: Modifier = Modifier) {
+    Column(
+        modifier = modifier,
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(2.dp)
+    ) {
+        Text(
+            value, color = color, fontWeight = FontWeight.SemiBold, fontSize = 20.sp,
+            maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis
+        )
+        Text(
+            label, color = OnHeroMuted, fontSize = 11.sp,
+            maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis
+        )
     }
 }
 
@@ -277,6 +315,9 @@ private fun MusicRow(
     isPlaying: Boolean,
     isCurrent: Boolean,
     onTap: () -> Unit,
+    positionMs: () -> Long = { 0L },
+    durationMs: () -> Long = { 0L },
+    onSeek: (Long) -> Unit = {},
     selectionMode: Boolean = false,
     isSelected: Boolean = false,
     onToggleSelected: () -> Unit = {}
@@ -286,7 +327,7 @@ private fun MusicRow(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(16.dp))
+                .clip(RoundedCornerShape(20.dp))
                 .background(if (isCurrent) cs.secondaryContainer.copy(alpha = 0.6f) else Color.Transparent)
                 .let { if (selectionMode) it.clickable { onToggleSelected() } else it.clickable { onTap() } }
                 .padding(horizontal = 8.dp, vertical = 10.dp),
@@ -323,6 +364,15 @@ private fun MusicRow(
                 )
             }
         }
+        if (isCurrent) {
+            MusicSeekBar(
+                isPlaying = isPlaying,
+                positionMs = positionMs,
+                durationMs = durationMs,
+                fallbackDurationMs = track.durationMs,
+                onSeek = onSeek
+            )
+        }
         HorizontalDivider(Modifier.padding(start = 66.dp), color = cs.outlineVariant.copy(alpha = 0.5f))
     }
 }
@@ -339,4 +389,58 @@ private fun formatBytesM(bytes: Long): String = when {
     bytes >= 1024L * 1024L         -> "%.1f MB".format(bytes / (1024.0 * 1024.0))
     bytes >= 1024L                 -> "%.0f KB".format(bytes / 1024.0)
     else                           -> "$bytes B"
+}
+
+
+@Composable
+private fun MusicSeekBar(
+    isPlaying: Boolean,
+    positionMs: () -> Long,
+    durationMs: () -> Long,
+    fallbackDurationMs: Long,
+    onSeek: (Long) -> Unit
+) {
+    var position by remember { mutableLongStateOf(0L) }
+    var duration by remember { mutableLongStateOf(fallbackDurationMs) }
+    var scrubbing by remember { mutableStateOf(false) }
+    var scrubValue by remember { mutableFloatStateOf(0f) }
+
+    // Poll only while playing; one sync when paused/track changes.
+    LaunchedEffect(isPlaying) {
+        if (!scrubbing) {
+            position = positionMs()
+            val d = durationMs()
+            if (d > 0) duration = d
+        }
+        while (isPlaying) {
+            if (!scrubbing) {
+                position = positionMs()
+                val d = durationMs()
+                if (d > 0) duration = d
+            }
+            kotlinx.coroutines.delay(500)
+        }
+    }
+
+    val total = duration.coerceAtLeast(1L)
+    val shown = if (scrubbing) (scrubValue * total).toLong() else position.coerceIn(0L, total)
+
+    Row(
+        Modifier.fillMaxWidth().padding(start = 58.dp, end = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Text(formatDurationM(shown), fontSize = 11.sp, color = TextMuted)
+        Slider(
+            value = if (scrubbing) scrubValue else (shown.toFloat() / total).coerceIn(0f, 1f),
+            onValueChange = { scrubbing = true; scrubValue = it },
+            onValueChangeFinished = {
+                onSeek((scrubValue * total).toLong())
+                position = (scrubValue * total).toLong()
+                scrubbing = false
+            },
+            modifier = Modifier.weight(1f)
+        )
+        Text(formatDurationM(total), fontSize = 11.sp, color = TextMuted)
+    }
 }

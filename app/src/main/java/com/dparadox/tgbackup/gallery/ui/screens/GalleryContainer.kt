@@ -8,7 +8,18 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.platform.LocalContext
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -33,7 +44,27 @@ fun GalleryContainer(
     onOpenTrash: () -> Unit = {},
     onOpenDuplicates: () -> Unit = {}
 ) {
-    var selectedTab by remember { mutableStateOf(0) }
+    var selectedTab by rememberSaveable { mutableIntStateOf(0) }
+
+    // Honest permission state: without media access the grids are empty
+    // because Android hides the library, not because there are no photos.
+    val context = LocalContext.current
+    var hasMediaAccess by remember { mutableStateOf(hasAnyMediaAccess(context)) }
+    val permissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { hasMediaAccess = hasAnyMediaAccess(context) }
+    // Re-check on resume so granting access in Android Settings and
+    // coming back clears the banner without restarting the app.
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                hasMediaAccess = hasAnyMediaAccess(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     Column(
         modifier = Modifier
@@ -66,13 +97,39 @@ fun GalleryContainer(
             )
         )
 
+        if (!hasMediaAccess) {
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = MaterialTheme.colorScheme.errorContainer,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 8.dp)
+            ) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Media permission not granted",
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onErrorContainer
+                    )
+                    Text(
+                        "The gallery cannot see your photos and videos until you allow media access. Nothing is wrong with your files.",
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                        fontSize = 13.sp
+                    )
+                    Button(onClick = { permissionLauncher.launch(mediaPermissions()) }) {
+                        Text("Grant media access")
+                    }
+                }
+            }
+        }
+
         // Segmented toggle
         Row(
             Modifier
                 .widthIn(max = 400.dp)
-                .fillMaxWidth(0.9f)
+                .fillMaxWidth()
                 .align(Alignment.CenterHorizontally)
-                .padding(vertical = 8.dp)
+                .padding(horizontal = 16.dp, vertical = 8.dp)
                 .clip(RoundedCornerShape(50))
                 .background(MaterialTheme.colorScheme.surfaceContainer)
                 .padding(4.dp),
@@ -120,25 +177,45 @@ private fun GalleryTabChip(
     Surface(
         onClick = onClick,
         shape = RoundedCornerShape(50),
-        color = if (selected) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent,
-        modifier = modifier.height(38.dp)
+        color = if (selected) MaterialTheme.colorScheme.primary else Color.Transparent,
+        modifier = modifier.height(44.dp)
     ) {
         Row(
-            Modifier.fillMaxSize(),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            Modifier.fillMaxSize().padding(horizontal = 12.dp),
+            horizontalArrangement = Arrangement.Center,
             verticalAlignment = Alignment.CenterVertically
         ) {
             Icon(
                 icon,
                 null,
-                tint = if (selected) MaterialTheme.colorScheme.onSecondaryContainer else TextMuted,
+                tint = if (selected) MaterialTheme.colorScheme.onPrimary else TextMuted,
                 modifier = Modifier.size(16.dp)
             )
+            Spacer(Modifier.width(6.dp))
             Text(
                 label,
-                color = if (selected) MaterialTheme.colorScheme.onSecondaryContainer else TextMuted,
-                style = MaterialTheme.typography.labelLarge
+                color = if (selected) MaterialTheme.colorScheme.onPrimary else TextMuted,
+                style = MaterialTheme.typography.labelLarge,
+                maxLines = 1,
+                softWrap = false
             )
         }
     }
 }
+
+/** Runtime permissions that expose the photo/video library on this Android version. */
+internal fun mediaPermissions(): Array<String> =
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        arrayOf(Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_MEDIA_VIDEO)
+    } else {
+        arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
+    }
+
+/** True when at least part of the photo/video library is visible to the app. */
+internal fun hasAnyMediaAccess(context: android.content.Context): Boolean =
+    mediaPermissions().any { permission ->
+        ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
+    }
+
+internal const val MEDIA_PERMISSION_EMPTY_TEXT =
+    "Media permission not granted. Grant Photos and Videos access above, or in Android Settings > Apps > TG x Media Backup > Permissions, then reopen the Gallery."

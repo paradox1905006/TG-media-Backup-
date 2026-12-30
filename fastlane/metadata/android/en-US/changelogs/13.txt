@@ -1,0 +1,4 @@
+v3.2.3
+- Multi-device support: set a Device name in Settings > Multi-Device on each phone; topics are created per device (DeviceName · FolderName) in the same Telegram group
+- Per-device cloud history backup: restore refuses another device's snapshot; older backups still restore normally
+- Changing the device name creates new topics; old topics stay untouched

@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
@@ -15,14 +17,54 @@ android {
         applicationId = "com.dparadox.tgbackup"
         minSdk = 26          // Android 8.0+
         targetSdk = 35
-        versionCode = 9
-        versionName = "3.1.4"
+        versionCode = 16
+        versionName = "3.2.6"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    // Release signing schemes: V1 + V2 + V3 all enabled so the APK installs
+    // on every OEM installer (some reject V2-only packages). Never remove.
+    //
+    // Release credentials come from keystore.properties in the project root
+    // (gitignored; copy keystore.properties.example and fill it in). When
+    // that file is absent — CI, F-Droid, a fresh clone — no release
+    // signingConfig is applied and the project still configures and builds
+    // (assembleRelease then produces an unsigned APK).
+    val keystorePropertiesFile = rootProject.file("keystore.properties")
+    val keystoreProperties = Properties().apply {
+        if (keystorePropertiesFile.exists()) {
+            keystorePropertiesFile.inputStream().use { load(it) }
+        }
+    }
+    val hasReleaseKeystore = keystorePropertiesFile.exists() &&
+        listOf("storeFile", "storePassword", "keyAlias", "keyPassword")
+            .all { !keystoreProperties.getProperty(it).isNullOrBlank() }
+
+    signingConfigs {
+        getByName("debug") {
+            enableV1Signing = true
+            enableV2Signing = true
+            enableV3Signing = true
+        }
+        if (hasReleaseKeystore) {
+            create("release") {
+                storeFile = rootProject.file(keystoreProperties.getProperty("storeFile"))
+                storePassword = keystoreProperties.getProperty("storePassword")
+                keyAlias = keystoreProperties.getProperty("keyAlias")
+                keyPassword = keystoreProperties.getProperty("keyPassword")
+                enableV1Signing = true
+                enableV2Signing = true
+                enableV3Signing = true
+            }
+        }
+    }
+
     buildTypes {
         release {
+            if (hasReleaseKeystore) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(

@@ -15,3 +15,9 @@ local.properties
 *.keystore
 !/gradle/wrapper/gradle-wrapper.jar
 .artifacts
+
+# Signing material — never commit a release key or its passwords
+*.jks
+*.keystore
+keystore.properties
+.kotlin/

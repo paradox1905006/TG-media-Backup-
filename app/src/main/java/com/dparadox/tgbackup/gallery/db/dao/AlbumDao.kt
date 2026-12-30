@@ -27,4 +27,15 @@ interface AlbumDao {
 
     @Query("DELETE FROM gallery_albums")
     suspend fun clearAll()
+
+    @Query("DELETE FROM gallery_albums WHERE bucketId NOT IN (:bucketIds)")
+    suspend fun deleteNotIn(bucketIds: List<String>)
+
+    @Query(
+        "UPDATE gallery_albums SET itemCount = (" +
+            "SELECT COUNT(*) FROM gallery_media_items " +
+            "WHERE gallery_media_items.bucketId = gallery_albums.bucketId " +
+            "AND isTrashed = 0 AND isHidden = 0)"
+    )
+    suspend fun recountItemCounts()
 }

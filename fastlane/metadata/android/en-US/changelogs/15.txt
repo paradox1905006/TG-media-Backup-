@@ -1,0 +1,1 @@
+v3.2.5: pinned backup index replaces single-pin snapshot — every device's latest DB backup is listed in one pinned index message, each phone merges only its own entry, restore finds your device's backup; legacy pinned backups still restore and migrate into the index. DB backups are never auto-deleted anymore (old files stay until you remove them in Telegram).

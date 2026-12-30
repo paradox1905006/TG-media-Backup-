@@ -31,6 +31,47 @@ import java.util.*
 fun HistoryScreen(viewModel: MainViewModel) {
     val history by viewModel.uploadHistory.collectAsStateWithLifecycle()
     val stats   by viewModel.stats.collectAsStateWithLifecycle()
+    var pendingReupload by remember { mutableStateOf<UploadedFile?>(null) }
+
+    // Legacy 20-50 MB non-split uploads exceed the Bot API download
+    // ceiling: backed up, but the app cannot restore them (C1).
+    val needsReuploadCount = remember(history) { history.count { it.needsReupload() } }
+
+    pendingReupload?.let { record ->
+        AlertDialog(
+            onDismissRequest = { pendingReupload = null },
+            title = { Text("Re-backup this file?", fontWeight = FontWeight.Bold, color = TextPrimary) },
+            text = {
+                Text(
+                    "\"${record.fileName}\" was uploaded as one large file, so Telegram will not " +
+                        "let the app download it back. Marking it for re-backup makes the next sync " +
+                        "upload the copy still on this phone again in restorable parts " +
+                        "(keep Split-Upload on in Settings). The old copy stays in the Telegram group.",
+                    color = TextSecondary, lineHeight = 19.sp
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        pendingReupload = null
+                        viewModel.markForReupload(record)
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Primary,
+                        contentColor = MaterialTheme.colorScheme.onPrimary
+                    ),
+                    shape = RoundedCornerShape(16.dp)
+                ) { Text("Re-backup", fontWeight = FontWeight.Bold) }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingReupload = null }) {
+                    Text("Cancel", color = TextSecondary)
+                }
+            },
+            containerColor = SurfaceElevated,
+            shape = RoundedCornerShape(28.dp)
+        )
+    }
 
     LazyColumn(
         modifier = Modifier
@@ -48,7 +89,7 @@ fun HistoryScreen(viewModel: MainViewModel) {
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column {
+                    Column(Modifier.weight(1f)) {
                         Text(
                             "Upload History",
                             style = MaterialTheme.typography.headlineMedium,
@@ -68,7 +109,7 @@ fun HistoryScreen(viewModel: MainViewModel) {
                                 containerColor = DestructiveDim,
                                 contentColor   = Destructive
                             ),
-                            shape = RoundedCornerShape(12.dp),
+                            shape = RoundedCornerShape(16.dp),
                             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
                         ) {
                             Icon(Icons.Default.Refresh, null, modifier = Modifier.size(16.dp))
@@ -76,7 +117,9 @@ fun HistoryScreen(viewModel: MainViewModel) {
                             Text(
                                 "Retry ${stats.failed}",
                                 fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                softWrap = false
                             )
                         }
                     }
@@ -112,6 +155,29 @@ fun HistoryScreen(viewModel: MainViewModel) {
                     ActivityTimeline(history)
                 }
 
+                if (needsReuploadCount > 0) {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(20.dp))
+                            .background(WarningDim)
+                            .padding(14.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.Top
+                    ) {
+                        Icon(
+                            Icons.Default.Warning, null, tint = Warning,
+                            modifier = Modifier.size(18.dp).padding(top = 1.dp)
+                        )
+                        Text(
+                            "$needsReuploadCount file(s) below were uploaded as single large files " +
+                                "and cannot be restored in the app. Use Re-backup on each one while " +
+                                "the original is still on this phone.",
+                            color = TextSecondary, fontSize = 12.sp, lineHeight = 17.sp
+                        )
+                    }
+                }
+
                 SectionLabel("RECENT UPLOADS")
             }
         }
@@ -126,7 +192,7 @@ fun HistoryScreen(viewModel: MainViewModel) {
                     contentAlignment = Alignment.Center
                 ) {
                     EmptyState(
-                        emoji    = "📂",
+                        icon = Icons.Default.CloudUpload,
                         title    = "No uploads yet",
                         subtitle = "Once your first sync runs, all uploaded files will appear here."
                     )
@@ -140,7 +206,7 @@ fun HistoryScreen(viewModel: MainViewModel) {
             key = { _, it -> it.hash },
             contentType = { _, _ -> "history_item" } // lets LazyColumn reuse composition slots while scrolling
         ) { _, record ->
-            HistoryItem(record)
+            HistoryItem(record, onReupload = { pendingReupload = record })
         }
     }
 }
@@ -174,7 +240,7 @@ private fun ActivityTimeline(history: List<UploadedFile>) {
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(24.dp))
+            .clip(RoundedCornerShape(28.dp))
             .background(Surface)
             .padding(14.dp)
     ) {
@@ -223,7 +289,7 @@ private fun ActivityTimeline(history: List<UploadedFile>) {
 private fun HistoryStatCard(value: String, label: String, color: Color, modifier: Modifier = Modifier) {
     Box(
         modifier = modifier
-            .clip(RoundedCornerShape(24.dp))
+            .clip(RoundedCornerShape(28.dp))
             .background(color.copy(alpha = 0.10f))
             .padding(vertical = 14.dp),
         contentAlignment = Alignment.Center
@@ -236,13 +302,21 @@ private fun HistoryStatCard(value: String, label: String, color: Color, modifier
                 value,
                 fontWeight = FontWeight.SemiBold,
                 fontSize   = 22.sp,
-                color      = color
+                color      = color,
+                maxLines = 1,
+                softWrap = false,
+                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                modifier = Modifier.padding(horizontal = 6.dp)
             )
             Text(
                 label,
                 fontSize   = 10.sp,
                 fontWeight = FontWeight.Medium,
-                color      = color.copy(alpha = 0.7f)
+                color      = color.copy(alpha = 0.7f),
+                maxLines = 1,
+                softWrap = false,
+                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                modifier = Modifier.padding(horizontal = 6.dp)
             )
         }
     }
@@ -250,8 +324,12 @@ private fun HistoryStatCard(value: String, label: String, color: Color, modifier
 
 // ── History item ───────────────────────────────────────────────────────────
 
+private fun UploadedFile.needsReupload(): Boolean =
+    status == "success" && !isSplit &&
+        fileSize > MainViewModel.RESTORE_DOWNLOAD_LIMIT_BYTES
+
 @Composable
-private fun HistoryItem(record: UploadedFile) {
+private fun HistoryItem(record: UploadedFile, onReupload: () -> Unit = {}) {
     val (statusIcon, statusLabel, statusColor) = remember(record.status) {
         when (record.status) {
             "success"   -> Triple(Icons.Default.CheckCircle, "Uploaded",  Success)
@@ -301,6 +379,35 @@ private fun HistoryItem(record: UploadedFile) {
             }
             // Status badge
             StatusBadge(statusLabel, statusColor)
+        }
+        if (record.needsReupload()) {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(start = 62.dp, end = 4.dp, bottom = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Icon(Icons.Default.Warning, null, tint = Warning, modifier = Modifier.size(16.dp))
+                Text(
+                    "Needs re-upload to restore",
+                    color = Warning, fontSize = 12.sp, fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f), maxLines = 2
+                )
+                FilledTonalButton(
+                    onClick = onReupload,
+                    colors = ButtonDefaults.filledTonalButtonColors(
+                        containerColor = WarningDim,
+                        contentColor = Warning
+                    ),
+                    shape = RoundedCornerShape(14.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                ) {
+                    Icon(Icons.Default.CloudUpload, null, modifier = Modifier.size(15.dp))
+                    Spacer(Modifier.width(5.dp))
+                    Text("Re-backup", fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
+                }
+            }
         }
         HorizontalDivider(Modifier.padding(start = 62.dp), color = cs.outlineVariant.copy(alpha = 0.5f))
     }

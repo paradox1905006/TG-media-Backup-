@@ -55,15 +55,26 @@ fun FolderDetailScreen(
 
     var mediaList by remember { mutableStateOf<List<FileSyncEngine.MediaFile>>(emptyList()) }
     var isLoading by remember { mutableStateOf(true) }
+    var isHashing by remember { mutableStateOf(false) }
     var selectedFilter by remember { mutableStateOf("All") }
 
+    // C14: show the grid as soon as the (unhashed) list is known; hashes
+    // for the selection checkmarks fill in behind it. Leaving the screen
+    // cancels the hashing coroutine.
     LaunchedEffect(folderPath) {
-        mediaList = if (isAllMedia) {
-            viewModel.getMediaForFolder(null as String?)
+        val fast = if (isAllMedia) {
+            viewModel.getMediaForFolderFast(null as String?)
         } else {
-            viewModel.getMediaForFolder(folderPath)
+            viewModel.getMediaForFolderFast(folderPath)
         }
+        mediaList = fast
         isLoading = false
+        isHashing = true
+        try {
+            viewModel.hashFolderMedia(fast) { updated -> mediaList = updated }
+        } finally {
+            isHashing = false
+        }
     }
 
     val filteredMedia = remember(mediaList, selectedFilter) {
@@ -100,7 +111,9 @@ fun FolderDetailScreen(
                         Text(
                             displayTitle,
                             style = MaterialTheme.typography.titleLarge,
-                            color = MaterialTheme.colorScheme.onSurface
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
                         )
                         if (!isLoading) {
                             Text(
@@ -152,7 +165,7 @@ fun FolderDetailScreen(
                                 FilterChip(
                                     selected = selected,
                                     onClick = { selectedFilter = filter },
-                                    label = { Text(filter, fontSize = 12.sp) },
+                                    label = { Text(filter, fontSize = 12.sp, maxLines = 1, softWrap = false) },
                                     colors = FilterChipDefaults.filterChipColors(
                                         selectedContainerColor = Primary,
                                         selectedLabelColor = Color.White,
@@ -165,7 +178,7 @@ fun FolderDetailScreen(
                                         selectedBorderColor = Primary,
                                         borderColor = Border
                                     ),
-                                    shape = RoundedCornerShape(10.dp)
+                                    shape = RoundedCornerShape(14.dp)
                                 )
                             }
                         }
@@ -194,6 +207,21 @@ fun FolderDetailScreen(
                             "${selectedHashes.size} file${if (selectedHashes.size != 1) "s" else ""} selected",
                             color = Primary, fontWeight = FontWeight.SemiBold, fontSize = 12.sp
                         )
+                        if (isHashing) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                CircularProgressIndicator(
+                                    color = Primary, strokeWidth = 2.dp,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Text(
+                                    "Checking backup status…",
+                                    color = TextMuted, fontSize = 11.sp, maxLines = 1
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -214,7 +242,7 @@ fun FolderDetailScreen(
                         contentAlignment = Alignment.Center
                     ) {
                         EmptyState(
-                            emoji    = "🖼️",
+                            icon = Icons.Default.PhotoLibrary,
                             title    = "No media found",
                             subtitle = "This selection doesn't contain any photos or videos."
                         )
@@ -229,9 +257,10 @@ fun FolderDetailScreen(
                         verticalArrangement   = Arrangement.spacedBy(6.dp),
                         modifier = Modifier.fillMaxSize()
                     ) {
-                        items(displayedItems, key = { it.uri.toString() + it.hash }) { media ->
-                            val isSelected = selectedHashes.contains(media.hash)
-                            MediaGridItem(media, isSelected) { viewModel.toggleMediaSelected(media.hash) }
+                        // Key by URI only: hash changes as lazy hashing fills in.
+                        items(displayedItems, key = { it.uri.toString() }) { media ->
+                            val isSelected = media.hash.isNotEmpty() && selectedHashes.contains(media.hash)
+                            MediaGridItem(media, isSelected) { viewModel.toggleMediaSelectedFor(media) }
                         }
                         
                         if (visibleCount < filteredMedia.size) {
@@ -266,7 +295,7 @@ fun MediaGridItem(
         modifier = Modifier
             .aspectRatio(1f)
             .scale(scale)
-            .clip(RoundedCornerShape(12.dp))
+            .clip(RoundedCornerShape(16.dp))
             .background(MaterialTheme.colorScheme.surfaceContainerHigh)
             .clickable { onClick() }
     ) {

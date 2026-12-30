@@ -81,4 +81,11 @@ class TimelineViewModel @Inject constructor(
             exitSelectionMode()
         }
     }
+
+    fun batchUnfavorite(ids: List<Long>) {
+        viewModelScope.launch {
+            galleryRepository.setFavorite(ids, false)
+            exitSelectionMode()
+        }
+    }
 }

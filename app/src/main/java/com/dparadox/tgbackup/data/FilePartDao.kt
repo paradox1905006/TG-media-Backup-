@@ -22,4 +22,8 @@ interface FilePartDao {
 
     @Query("DELETE FROM file_parts WHERE hash = :hash")
     suspend fun deletePartsForHash(hash: String)
+
+    /** Clears every chunk map (database reset must not leave orphan parts). */
+    @Query("DELETE FROM file_parts")
+    suspend fun deleteAll()
 }

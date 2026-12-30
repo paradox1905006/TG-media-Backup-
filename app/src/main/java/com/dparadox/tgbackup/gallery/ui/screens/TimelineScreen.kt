@@ -15,7 +15,11 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
+import androidx.activity.compose.BackHandler
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -51,6 +55,7 @@ fun TimelineScreen(
     val selectedIds by viewModel.selectedIds.collectAsStateWithLifecycle()
     val pendingDeleteIntent by viewModel.pendingDeleteIntent.collectAsStateWithLifecycle()
     val pagingItems = viewModel.pagingTimeline.collectAsLazyPagingItems()
+    val backedUpPaths by viewModel.backedUpPaths.collectAsStateWithLifecycle()
 
     val deleteLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartIntentSenderForResult()
@@ -60,6 +65,9 @@ fun TimelineScreen(
         }
         viewModel.consumeDeleteIntent()
     }
+
+    // Back exits selection first instead of leaving the Gallery.
+    BackHandler(enabled = isSelectionMode) { viewModel.exitSelectionMode() }
 
     LaunchedEffect(pendingDeleteIntent) {
         pendingDeleteIntent?.let {
@@ -83,8 +91,16 @@ fun TimelineScreen(
         )
 
         if (pagingItems.itemCount == 0 && !isSyncing) {
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text("No photos or videos yet", color = TextMuted, fontSize = 14.sp)
+            val context = LocalContext.current
+            Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+                Text(
+                    if (hasAnyMediaAccess(context)) {
+                        "No photos or videos found on this device yet. Tap the refresh icon after adding media."
+                    } else {
+                        MEDIA_PERMISSION_EMPTY_TEXT
+                    },
+                    color = TextMuted, fontSize = 14.sp, textAlign = TextAlign.Center
+                )
             }
             return@Column
         }
@@ -92,9 +108,9 @@ fun TimelineScreen(
         LazyVerticalGrid(
             columns = GridCells.Fixed(3),
             modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(4.dp),
-            horizontalArrangement = Arrangement.spacedBy(2.dp),
-            verticalArrangement = Arrangement.spacedBy(2.dp)
+            contentPadding = PaddingValues(6.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             items(
                 count = pagingItems.itemCount,
@@ -116,6 +132,7 @@ fun TimelineScreen(
                     is TimelineItem.Header -> DateHeader(item.date)
                     is TimelineItem.Item -> MediaGridCell(
                         media = item.media,
+                        isBackedUp = item.media.uri.toString() in backedUpPaths,
                         isSelected = item.media.mediaStoreId in selectedIds,
                         isSelectionMode = isSelectionMode,
                         onClick = {
@@ -142,14 +159,14 @@ private fun TimelineHeader(
     onRefresh: () -> Unit,
     onExitSelection: () -> Unit
 ) {
-    var showDeleteDialog by remember { mutableStateOf(false) }
+    var showDeleteDialog by rememberSaveable { mutableStateOf(false) }
 
     if (showDeleteDialog) {
         DeleteConfirmationDialog(
             count = selectedIds.size,
-            isPermanent = true,
+            isPermanent = false,
             onConfirm = {
-                viewModel.deletePermanently(selectedIds.toList())
+                viewModel.moveToTrash(selectedIds.toList())
                 showDeleteDialog = false
             },
             onDismiss = { showDeleteDialog = false }
@@ -223,6 +240,7 @@ private fun DateHeader(day: String) {
 @Composable
 fun MediaGridCell(
     media: MediaItem,
+    isBackedUp: Boolean = false,
     isSelected: Boolean,
     isSelectionMode: Boolean,
     onClick: () -> Unit,
@@ -231,7 +249,7 @@ fun MediaGridCell(
     Box(
         modifier = Modifier
             .aspectRatio(1f)
-            .clip(RoundedCornerShape(2.dp))
+            .clip(RoundedCornerShape(14.dp))
             .background(SurfaceAlt)
             .combinedClickable(
                 onClick = onClick,
@@ -261,6 +279,21 @@ fun MediaGridCell(
                     tint = Color.White,
                     modifier = Modifier.size(14.dp)
                 )
+            }
+        }
+
+        // Backed-up badge (already in Telegram cloud)
+        if (isBackedUp && !isSelectionMode) {
+            Box(
+                Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(4.dp)
+                    .size(18.dp)
+                    .clip(RoundedCornerShape(50))
+                    .background(LocalAppColors.current.success),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(Icons.Default.Check, "Backed up", tint = LocalAppColors.current.onSuccess, modifier = Modifier.size(12.dp))
             }
         }
 
@@ -294,7 +327,7 @@ fun MediaGridCell(
                 contentAlignment = Alignment.Center
             ) {
                 if (isSelected) {
-                    Icon(Icons.Default.Check, null, tint = Color.White, modifier = Modifier.size(14.dp))
+                    Icon(Icons.Default.Check, null, tint = OnPrimary, modifier = Modifier.size(14.dp))
                 }
             }
         }
