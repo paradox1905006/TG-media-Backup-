@@ -13,6 +13,7 @@ import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import androidx.work.workDataOf
+import com.dparadox.tgbackup.data.AppUpdateManager
 import com.dparadox.tgbackup.data.DbBackupManager
 import com.dparadox.tgbackup.data.AppDatabase
 import com.dparadox.tgbackup.data.SelectedMedia
@@ -712,6 +713,244 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun toast(message: String, long: Boolean = true) {
         Toast.makeText(getApplication(), message, if (long) Toast.LENGTH_LONG else Toast.LENGTH_SHORT).show()
+    }
+
+    // ── App updates (GitHub Releases) ───────────────────────────────────
+    // Auto check on app open (throttled to once per 12 hours, silent on
+    // failure) + manual check in Settings > About. "Later" snoozes that
+    // version for 24 hours; a newer version or a manual check always
+    // shows the dialog again. The APK downloads in-app with progress and
+    // is handed to the system installer — never installed silently.
+
+    enum class UpdatePhase { AVAILABLE, DOWNLOADING, NEED_INSTALL_PERMISSION, ERROR }
+
+    data class UpdateUiState(
+        val info: AppUpdateManager.UpdateInfo,
+        val phase: UpdatePhase = UpdatePhase.AVAILABLE,
+        /** 0f..1f while downloading, -1f when size is unknown. */
+        val progress: Float = -1f,
+        val message: String? = null
+    )
+
+    private val updateManager = AppUpdateManager()
+    private val _updateState = MutableStateFlow<UpdateUiState?>(null)
+    val updateState: StateFlow<UpdateUiState?> = _updateState
+    private val _isCheckingUpdate = MutableStateFlow(false)
+    val isCheckingUpdate: StateFlow<Boolean> = _isCheckingUpdate
+    private var updateDownloadJob: Job? = null
+
+    /** Installed versionName from PackageManager (never hardcoded). */
+    fun currentAppVersion(): String = try {
+        getApplication<Application>().packageManager
+            .getPackageInfo(getApplication<Application>().packageName, 0).versionName ?: ""
+    } catch (e: Exception) { "" }
+
+    private fun isOnline(): Boolean {
+        val cm = getApplication<Application>()
+            .getSystemService(android.content.Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return false
+        val network = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(network) ?: return false
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    }
+
+    /**
+     * Automatic check, called when the app comes to the foreground.
+     * Runs at most once per 12 hours and only while online; failures
+     * are silent (the user did not ask), and a snoozed version stays
+     * quiet until its 24-hour snooze expires.
+     */
+    fun maybeAutoCheckForUpdate() {
+        if (_updateState.value != null || _isCheckingUpdate.value) return
+        if (!settings.termsAccepted) return
+        val now = System.currentTimeMillis()
+        if (now - settings.lastUpdateCheckMs < 12L * 60L * 60L * 1000L) return
+        if (!isOnline()) return
+        settings.lastUpdateCheckMs = now
+        checkForUpdate(manual = false)
+    }
+
+    /** Manual check from Settings > About: always reports the result. */
+    fun checkForUpdateManually() {
+        if (_isCheckingUpdate.value) return
+        if (_updateState.value?.phase == UpdatePhase.DOWNLOADING) return
+        settings.lastUpdateCheckMs = System.currentTimeMillis()
+        checkForUpdate(manual = true)
+    }
+
+    private fun checkForUpdate(manual: Boolean) {
+        _isCheckingUpdate.value = true
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val latest = updateManager.fetchLatestRelease()
+                val current = currentAppVersion()
+                val isNewer = AppUpdateManager.compareVersions(latest.version, current) > 0
+                withContext(Dispatchers.Main) {
+                    when {
+                        isNewer && (manual || !isUpdateSnoozed(latest.version)) ->
+                            _updateState.value = UpdateUiState(latest)
+                        isNewer -> Unit // snoozed: stay quiet on auto check
+                        manual -> toast("You're on the latest version (v$current).", long = false)
+                        else -> Unit
+                    }
+                }
+            } catch (e: AppUpdateManager.UpdateException) {
+                if (manual) withContext(Dispatchers.Main) { toast(e.message ?: "Update check failed.") }
+            } catch (e: Exception) {
+                Log.w("MainViewModel", "Update check failed", e)
+                if (manual) withContext(Dispatchers.Main) {
+                    toast("Update check failed. Check your internet connection.")
+                }
+            } finally {
+                _isCheckingUpdate.value = false
+            }
+        }
+    }
+
+    private fun isUpdateSnoozed(version: String): Boolean =
+        settings.updateSnoozedVersion == version &&
+            System.currentTimeMillis() < settings.updateSnoozeUntilMs
+
+    /** "Later": hide the dialog and snooze this version for 24 hours. */
+    fun snoozeUpdate() {
+        val state = _updateState.value ?: return
+        if (state.phase == UpdatePhase.DOWNLOADING) return
+        settings.updateSnoozedVersion = state.info.version
+        settings.updateSnoozeUntilMs = System.currentTimeMillis() + 24L * 60L * 60L * 1000L
+        _updateState.value = null
+    }
+
+    /** Close the dialog without snoozing (error / permission states). */
+    fun dismissUpdate() {
+        if (_updateState.value?.phase == UpdatePhase.DOWNLOADING) return
+        _updateState.value = null
+    }
+
+    /**
+     * "Update now": download the release APK in-app, then open the
+     * system installer. If the release has no APK asset, open the
+     * GitHub release page instead. If Android has not allowed this app
+     * to install packages yet, switch to the permission phase so the
+     * dialog can guide the user to the right settings screen.
+     */
+    fun startUpdateDownload() {
+        val state = _updateState.value ?: return
+        if (state.phase == UpdatePhase.DOWNLOADING) return
+        val info = state.info
+        if (info.apkUrl == null) {
+            openUrl(info.htmlUrl)
+            _updateState.value = null
+            return
+        }
+        val app = getApplication<Application>()
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O &&
+            !app.packageManager.canRequestPackageInstalls()
+        ) {
+            _updateState.value = state.copy(phase = UpdatePhase.NEED_INSTALL_PERMISSION)
+            return
+        }
+        _updateState.value = state.copy(phase = UpdatePhase.DOWNLOADING, progress = -1f, message = null)
+        updateDownloadJob = viewModelScope.launch(Dispatchers.IO) {
+            val dir = java.io.File(app.cacheDir, "updates")
+            val safeName = (info.apkName ?: "TG-Media-Backup-${info.version}.apk")
+                .replace(Regex("[^A-Za-z0-9._-]"), "_")
+            val target = java.io.File(dir, safeName)
+            try {
+                // Drop stale downloads from older versions first.
+                dir.listFiles()?.forEach { if (it != target) it.delete() }
+                updateManager.downloadApk(info, target) { fraction ->
+                    _updateState.value = _updateState.value?.copy(progress = fraction)
+                }
+                withContext(Dispatchers.Main) {
+                    _updateState.value = null
+                    launchInstaller(target)
+                }
+            } catch (e: AppUpdateManager.UpdateException) {
+                withContext(Dispatchers.Main) {
+                    val message = e.message ?: "Download failed."
+                    if (message == "Download cancelled.") {
+                        _updateState.value = UpdateUiState(info)
+                    } else {
+                        _updateState.value = UpdateUiState(info, UpdatePhase.ERROR, message = message)
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w("MainViewModel", "Update download failed", e)
+                target.delete()
+                withContext(Dispatchers.Main) {
+                    _updateState.value = UpdateUiState(
+                        info, UpdatePhase.ERROR,
+                        message = "Download failed. Check your internet connection and try again."
+                    )
+                }
+            }
+        }
+    }
+
+    fun cancelUpdateDownload() {
+        updateManager.cancelDownload()
+    }
+
+    /** Opens Android's "Install unknown apps" screen for this app. */
+    fun openInstallPermissionSettings() {
+        val app = getApplication<Application>()
+        try {
+            val intent = android.content.Intent(
+                android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:" + app.packageName)
+            ).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+            app.startActivity(intent)
+        } catch (e: Exception) {
+            Log.w("MainViewModel", "Install permission settings unavailable", e)
+            toast("Open Android Settings > Apps > TG × Media Backup > Install unknown apps, allow it, then tap Update now again.")
+        }
+    }
+
+    /** After returning from the permission screen, retry if now allowed. */
+    fun retryUpdateAfterPermission() {
+        val state = _updateState.value ?: return
+        if (state.phase != UpdatePhase.NEED_INSTALL_PERMISSION) return
+        val app = getApplication<Application>()
+        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.O ||
+            app.packageManager.canRequestPackageInstalls()
+        ) {
+            _updateState.value = state.copy(phase = UpdatePhase.AVAILABLE)
+            startUpdateDownload()
+        }
+    }
+
+    fun openUpdateReleasePage() {
+        val info = _updateState.value?.info ?: return
+        openUrl(info.htmlUrl)
+    }
+
+    private fun openUrl(url: String) {
+        try {
+            val intent = android.content.Intent(android.content.Intent.ACTION_VIEW, Uri.parse(url))
+                .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+            getApplication<Application>().startActivity(intent)
+        } catch (e: Exception) {
+            Log.w("MainViewModel", "No app can open $url", e)
+            toast("No browser found to open the release page.")
+        }
+    }
+
+    private fun launchInstaller(apk: java.io.File) {
+        val app = getApplication<Application>()
+        try {
+            val uri = androidx.core.content.FileProvider.getUriForFile(
+                app, app.packageName + ".fileprovider", apk
+            )
+            val intent = android.content.Intent(android.content.Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/vnd.android.package-archive")
+                addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            app.startActivity(intent)
+        } catch (e: Exception) {
+            Log.w("MainViewModel", "Could not launch installer", e)
+            toast("Download finished, but the installer could not be opened. Download the APK from the GitHub release page instead.")
+        }
     }
 
     private fun isOnUnmeteredNetwork(): Boolean {

@@ -26,6 +26,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.navigation.NavDestination.Companion.hierarchy
 import androidx.navigation.compose.*
 import com.dparadox.tgbackup.gallery.ui.screens.*
@@ -80,6 +83,10 @@ fun AppNavigation(viewModel: MainViewModel) {
         Tab("history",   "History",   Icons.Default.History),
         Tab("settings",  "Settings",  Icons.Default.Settings),
     )
+
+    // GitHub-release update dialog: lives above navigation so the
+    // auto check can show it on whichever tab is open.
+    AppUpdateDialog(viewModel)
 
     Scaffold(
         containerColor = Background,
@@ -260,4 +267,144 @@ fun AppNavigation(viewModel: MainViewModel) {
             composable("settings") { SettingsScreen(viewModel) }
         }
     }
+}
+
+/**
+ * Update dialog for GitHub releases: new version + scrollable release
+ * notes, download progress with cancel, install-permission guidance,
+ * and error state. "Later" snoozes the version for 24 hours.
+ */
+@Composable
+private fun AppUpdateDialog(viewModel: MainViewModel) {
+    val state by viewModel.updateState.collectAsStateWithLifecycle()
+    val current = state ?: return
+    val info = current.info
+    val downloading = current.phase == MainViewModel.UpdatePhase.DOWNLOADING
+
+    AlertDialog(
+        onDismissRequest = {
+            // Back / outside tap = "Later", except mid-download.
+            if (!downloading) viewModel.snoozeUpdate()
+        },
+        containerColor = SurfaceElevated,
+        shape = RoundedCornerShape(28.dp),
+        icon = {
+            Box(
+                Modifier.size(48.dp).clip(RoundedCornerShape(50)).background(PrimaryDim),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(Icons.Default.SystemUpdate, null, tint = Primary, modifier = Modifier.size(24.dp))
+            }
+        },
+        title = {
+            Text(
+                when (current.phase) {
+                    MainViewModel.UpdatePhase.DOWNLOADING -> "Downloading update"
+                    MainViewModel.UpdatePhase.NEED_INSTALL_PERMISSION -> "Allow installs first"
+                    MainViewModel.UpdatePhase.ERROR -> "Update failed"
+                    MainViewModel.UpdatePhase.AVAILABLE -> "Update available"
+                },
+                fontWeight = FontWeight.Bold, color = TextPrimary
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                when (current.phase) {
+                    MainViewModel.UpdatePhase.AVAILABLE -> {
+                        Text(
+                            "Version ${info.version} is available on GitHub" +
+                                if (info.apkSize > 0) " (%.1f MB).".format(info.apkSize / (1024f * 1024f)) else ".",
+                            color = TextSecondary, lineHeight = 20.sp
+                        )
+                        if (info.notes.isNotBlank()) {
+                            Column(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(max = 220.dp)
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .background(SurfaceAlt)
+                                    .verticalScroll(rememberScrollState())
+                                    .padding(12.dp)
+                            ) {
+                                Text(info.notes, color = TextSecondary, fontSize = 13.sp, lineHeight = 18.sp)
+                            }
+                        }
+                        if (info.apkUrl == null) {
+                            Text(
+                                "This release has no APK attached, so Update now opens the GitHub release page.",
+                                color = TextSecondary, fontSize = 13.sp, lineHeight = 18.sp
+                            )
+                        }
+                    }
+                    MainViewModel.UpdatePhase.DOWNLOADING -> {
+                        Text(
+                            "Downloading version ${info.version} from GitHub…",
+                            color = TextSecondary, lineHeight = 20.sp
+                        )
+                        if (current.progress >= 0f) {
+                            LinearProgressIndicator(
+                                progress = { current.progress },
+                                modifier = Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(50)),
+                                color = Primary
+                            )
+                            Text(
+                                "${(current.progress * 100).toInt()}%",
+                                color = TextSecondary, fontSize = 13.sp
+                            )
+                        } else {
+                            LinearProgressIndicator(
+                                modifier = Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(50)),
+                                color = Primary
+                            )
+                        }
+                    }
+                    MainViewModel.UpdatePhase.NEED_INSTALL_PERMISSION -> {
+                        Text(
+                            "Android needs your permission before this app can install updates. " +
+                                "Tap Open Settings, allow \"Install unknown apps\" for TG \u00d7 Media Backup, " +
+                                "then come back — the download will start automatically.",
+                            color = TextSecondary, lineHeight = 20.sp
+                        )
+                    }
+                    MainViewModel.UpdatePhase.ERROR -> {
+                        Text(
+                            current.message ?: "Something went wrong while updating.",
+                            color = TextSecondary, lineHeight = 20.sp
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            when (current.phase) {
+                MainViewModel.UpdatePhase.AVAILABLE -> Button(
+                    onClick = { viewModel.startUpdateDownload() },
+                    colors = ButtonDefaults.buttonColors(containerColor = Primary),
+                    shape = RoundedCornerShape(16.dp)
+                ) { Text("Update now", fontWeight = FontWeight.Bold, maxLines = 1) }
+                MainViewModel.UpdatePhase.DOWNLOADING -> Button(
+                    onClick = { viewModel.cancelUpdateDownload() },
+                    colors = ButtonDefaults.buttonColors(containerColor = Destructive),
+                    shape = RoundedCornerShape(16.dp)
+                ) { Text("Cancel download", fontWeight = FontWeight.Bold, maxLines = 1) }
+                MainViewModel.UpdatePhase.NEED_INSTALL_PERMISSION -> Button(
+                    onClick = { viewModel.openInstallPermissionSettings() },
+                    colors = ButtonDefaults.buttonColors(containerColor = Primary),
+                    shape = RoundedCornerShape(16.dp)
+                ) { Text("Open Settings", fontWeight = FontWeight.Bold, maxLines = 1) }
+                MainViewModel.UpdatePhase.ERROR -> Button(
+                    onClick = { viewModel.startUpdateDownload() },
+                    colors = ButtonDefaults.buttonColors(containerColor = Primary),
+                    shape = RoundedCornerShape(16.dp)
+                ) { Text("Try again", fontWeight = FontWeight.Bold, maxLines = 1) }
+            }
+        },
+        dismissButton = {
+            if (!downloading) {
+                TextButton(onClick = { viewModel.snoozeUpdate() }) {
+                    Text("Later", color = TextSecondary, maxLines = 1)
+                }
+            }
+        }
+    )
 }

@@ -60,6 +60,7 @@ fun SettingsScreen(viewModel: MainViewModel) {
     val otherDevices      by viewModel.otherDevices.collectAsStateWithLifecycle()
     val otherDeviceFolders by viewModel.otherDeviceFolders.collectAsStateWithLifecycle()
     val isCloudSyncing    by viewModel.isCloudSyncing.collectAsStateWithLifecycle()
+    val isCheckingUpdate  by viewModel.isCheckingUpdate.collectAsStateWithLifecycle()
     val storageStats      by viewModel.storageStats.collectAsStateWithLifecycle()
     val settings           = viewModel.settings
 
@@ -841,6 +842,31 @@ fun SettingsScreen(viewModel: MainViewModel) {
                         } catch (e: Exception) { "—" }
                     }
                     StatusBadge(appVersion, Primary)
+                }
+                GradientDivider()
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth().clickable(enabled = !isCheckingUpdate) {
+                        viewModel.checkForUpdateManually()
+                    }
+                ) {
+                    Box(Modifier.size(40.dp).clip(RoundedCornerShape(50)).background(PrimaryDim), contentAlignment = Alignment.Center) {
+                        if (isCheckingUpdate) {
+                            CircularProgressIndicator(Modifier.size(18.dp), color = Primary, strokeWidth = 2.dp)
+                        } else {
+                            Icon(Icons.Default.SystemUpdate, null, tint = Primary, modifier = Modifier.size(19.dp))
+                        }
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text("App Updates", color = TextSecondary, fontSize = 12.sp)
+                        Text(
+                            if (isCheckingUpdate) "Checking GitHub…" else "Check for updates",
+                            color = Primary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
+                            maxLines = 1
+                        )
+                    }
+                    Icon(Icons.Default.ChevronRight, null, tint = TextMuted, modifier = Modifier.size(18.dp))
                 }
                 GradientDivider()
                 Row(

@@ -17,8 +17,8 @@ android {
         applicationId = "com.dparadox.tgbackup"
         minSdk = 26          // Android 8.0+
         targetSdk = 35
-        versionCode = 16
-        versionName = "3.2.6"
+        versionCode = 17
+        versionName = "3.2.7"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

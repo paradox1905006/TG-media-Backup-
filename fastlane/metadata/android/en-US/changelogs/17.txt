@@ -1,0 +1,1 @@
+v3.2.7: In-app updates from GitHub Releases. The app checks for a newer release when opened (at most once every 12 hours, online only) and from Settings > About > Check for updates. Update now downloads the release APK in-app with progress and opens the Android installer for your confirmation; Later snoozes that version for 24 hours. Nothing is installed silently.

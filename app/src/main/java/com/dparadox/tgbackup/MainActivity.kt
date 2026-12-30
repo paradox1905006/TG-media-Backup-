@@ -40,6 +40,11 @@ class MainActivity : ComponentActivity() {
                     if (event == Lifecycle.Event.ON_RESUME) {
                         viewModel.refreshSettingsState()
                         viewModel.ensureSchedules()
+                        // GitHub update check (throttled inside the
+                        // ViewModel) + resume an update that was waiting
+                        // for the install permission.
+                        viewModel.retryUpdateAfterPermission()
+                        viewModel.maybeAutoCheckForUpdate()
                     }
                 }
                 lifecycleOwner.lifecycle.addObserver(observer)

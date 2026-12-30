@@ -67,6 +67,9 @@ class SettingsManager(context: Context) {
         private const val KEY_GET_UPDATES_OFFSET         = "get_updates_offset"
         private const val KEY_SPLIT_UPLOAD_ENABLED       = "split_upload_enabled"
         private const val KEY_DEVICE_NAME                = "device_name"
+        private const val KEY_LAST_UPDATE_CHECK_MS       = "last_update_check_ms"
+        private const val KEY_UPDATE_SNOOZED_VERSION     = "update_snoozed_version"
+        private const val KEY_UPDATE_SNOOZE_UNTIL_MS     = "update_snooze_until_ms"
 
         /** Max length of the user-set device name (topic names cap at 128 chars total). */
         const val MAX_DEVICE_NAME_LENGTH = 32
@@ -510,4 +513,25 @@ class SettingsManager(context: Context) {
 
     /** True if both bot token and chat ID have been entered. */
     fun isConfigured(): Boolean = botToken.isNotBlank() && chatId.isNotBlank()
+
+    // ── App updates (GitHub Releases) ───────────────────────────────────
+
+    /** When the last automatic update check ran (epoch ms, 0 = never). */
+    var lastUpdateCheckMs: Long
+        get() = prefs.getLong(KEY_LAST_UPDATE_CHECK_MS, 0L)
+        set(value) { prefs.edit().putLong(KEY_LAST_UPDATE_CHECK_MS, value).apply() }
+
+    /**
+     * "Later" snooze for the update dialog: the version the user put off
+     * and until when. The auto check stays quiet for that version until
+     * the snooze expires; a newer version always shows again, and a
+     * manual check in Settings always shows the dialog.
+     */
+    var updateSnoozedVersion: String
+        get() = prefs.getString(KEY_UPDATE_SNOOZED_VERSION, "") ?: ""
+        set(value) { prefs.edit().putString(KEY_UPDATE_SNOOZED_VERSION, value).apply() }
+
+    var updateSnoozeUntilMs: Long
+        get() = prefs.getLong(KEY_UPDATE_SNOOZE_UNTIL_MS, 0L)
+        set(value) { prefs.edit().putLong(KEY_UPDATE_SNOOZE_UNTIL_MS, value).apply() }
 }

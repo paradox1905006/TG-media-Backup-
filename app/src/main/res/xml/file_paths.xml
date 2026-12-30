@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  FileProvider paths. Only the updates subfolder of the app cache is
+  shareable, and only so the package installer can read the downloaded
+  release APK. Nothing else in the app is exposed.
+-->
+<paths>
+    <cache-path name="updates" path="updates/" />
+</paths>

@@ -1,4 +1,4 @@
-# TG × Media Backup — Android (Native Kotlin) `v3.2.6`
+# TG × Media Backup — Android (Native Kotlin) `v3.2.7`
 
 **TG × Media Backup** is a powerful, privacy-focused media backup solution for Android. It transforms a Telegram Group into your own personal, unlimited cloud storage, organizing your photos, videos, and music into structured Topics that mirror your device's folder hierarchy.
 
@@ -19,9 +19,14 @@
 - **🔑 Encryption key backup (important)**: If you enable file encryption, **back up the encryption key** (view/copy it in Settings and store it somewhere safe, or keep a Local Backup export). The key is not stored in the cloud snapshot. On a new phone you must enter the same key in Settings before restoring; without it, encrypted files and an encrypted history snapshot **cannot be decrypted — there is no recovery**. Turning encryption on does not re-encrypt files that were already uploaded in plain form.
 - **📱 Multi-Device Support**: Back up several phones into the same Telegram group. Set a **Device name** in Settings → Multi-Device on each phone (for example "Pixel 8") and topics are created per device — `Pixel 8 · Camera`, `Galaxy S23 · Camera` — while each phone keeps its own separate cloud history backup, so restores never mix between devices. Leave the device name empty for single-device use; everything then behaves exactly as before. **Restore from Other Device** (Dashboard → Cloud Restore) lists the other phones in the pinned backup index and restores their media files folder by folder — media only, the other phone's history is never imported into yours. To fully take over another phone's backup (history included), set the same Device name on the new phone and use the normal restore instead.
 - **🖼️ Built-in Gallery**: Timeline and Albums (by folder) views with a backed-up badge, Favorites, a Recycle Bin (deleted items can be restored; after 30 days the app permanently deletes them — Android may ask for confirmation — or you can empty the Bin yourself any time), a duplicate finder that shows each copy's name and folder, and an inline photo/video viewer.
+- **⬆️ In-App Updates**: Checks GitHub Releases automatically (throttled, online only) or manually in Settings → About, downloads the new APK in-app with progress, and hands it to the Android installer for your confirmation.
 - **🎨 Material 3 + Material You**: Dynamic colors from your wallpaper on Android 12+ (toggle in Settings → Appearance), System / Light / Dark / **AMOLED** (pure black) theme modes, and three colour styles — Calm Premium, Material You Soft and Clean Pro.
 
 ---
+
+## 🚀 What's New in v3.2.7
+
+- **In-app updates from GitHub Releases:** the app checks this project's GitHub Releases when you open it (at most once every 12 hours, only while online) and from **Settings → About → Check for updates**. When a newer version exists, a dialog shows the release notes; **Update now** downloads the release APK inside the app with a progress bar and opens the Android installer for you to confirm — nothing is ever installed silently. **Later** snoozes that version for 24 hours. Android will ask once to allow installs from this app ("Install unknown apps"). Updates must be signed with the same key as the installed app, or Android refuses them — keep signing releases with your own keystore. If a release has no APK attached, Update now opens the GitHub release page instead.
 
 ## 🚀 What's New in v3.2.6
 
@@ -178,6 +183,7 @@ Updates install over the old version as long as they are signed with the same ke
 | `WAKE_LOCK` | Keeps the CPU awake while a long upload/download is running. |
 | `RECEIVE_BOOT_COMPLETED` | Automatically restarts the background sync schedule after you reboot your phone. |
 | `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` | Lets you exempt the app from battery optimization so background sync is not delayed. |
+| `REQUEST_INSTALL_PACKAGES` | Lets the in-app updater hand the downloaded GitHub release APK to the Android installer. You still allow installs from this app once and confirm every install; nothing installs silently. |
 | `POST_NOTIFICATIONS` | Shows real-time upload/restore/migration progress and completion status. |
 
 No All Files Access (`MANAGE_EXTERNAL_STORAGE`), no location, contacts, camera or microphone permission is requested.
@@ -191,6 +197,7 @@ app/src/main/java/com/dparadox/tgbackup/
 ├── data/
 │   ├── AppDatabase.kt      — Room DB for upload tracking (v8: includes split-file chunks)
 │   ├── FilePart.kt         — Per-chunk metadata for split-uploaded large files
+│   ├── AppUpdateManager.kt — GitHub Releases update check + APK download
 │   ├── DbBackupManager.kt  — Shared cloud DB backup builder (optional encryption)
 │   ├── FileSyncEngine.kt   — MediaStore folder scanning & hashing
 │   └── SettingsManager.kt  — Encrypted credential storage
